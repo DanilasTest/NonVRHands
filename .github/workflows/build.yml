@@ -34,9 +34,15 @@ jobs:
           gradle-version: 8.7
 
       - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          gradle assembleDebug --no-daemon --stacktrace --warning-mode all 2>&1 | tee build.log
+          EXIT_CODE=${PIPESTATUS[0]}
+          echo "=== LAST 120 LINES OF BUILD LOG ==="
+          tail -n 120 build.log
+          exit $EXIT_CODE
 
       - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: joycon-hands-apk
