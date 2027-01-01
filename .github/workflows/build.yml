@@ -33,11 +33,19 @@ jobs:
         with:
           gradle-version: 8.7
 
+      - name: Debug environment
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          gradle --version
+          ls -la
+
       - name: Generate Gradle Wrapper
         run: gradle wrapper --gradle-version 8.7
 
       - name: Build Debug APK
         shell: bash
+        env:
+          GRADLE_OPTS: "-Xmx3g -XX:MaxMetaspaceSize=768m"
         run: |
           set -o pipefail
           ./gradlew assembleDebug --no-daemon --stacktrace --warning-mode all 2>&1 | tee build.log
