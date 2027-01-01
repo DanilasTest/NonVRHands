@@ -18,10 +18,10 @@ class InputAndSensorTest {
         s.press(1, InputButton.B, true)
         s.press(1, InputButton.R1, true)
         val out = BooleanArray(FINGER_COUNT)
-        s.computeTargets(useAxes = false, out = out)
+        s.computeTargets(1, useAxes = false, out = out)
         assertTrue(out.all { it })
         s.press(1, InputButton.X, false)
-        s.computeTargets(false, out)
+        s.computeTargets(1, false, out)
         assertFalse(out[FINGER_MIDDLE])
         assertTrue(out[FINGER_PINKY])
     }
@@ -30,19 +30,20 @@ class InputAndSensorTest {
     fun leftStickAndHatDriveFingers() {
         val s = HandInputState()
         val out = BooleanArray(FINGER_COUNT)
-        s.updateAxes(0, 0f, -0.9f, 0f, -0.9f) // вверх
-        s.computeTargets(useAxes = true, out)
+        s.updateAxes(-1, 0f, -0.9f, 0f, -0.9f) // вверх
+        s.computeTargets(-1, useAxes = true, out = out)
         assertTrue(out[FINGER_MIDDLE])
         assertFalse(out[FINGER_THUMB])
-        s.updateAxes(0, 0f, 0f, 0.9f, 0f) // стик вправо
-        s.computeTargets(true, out)
+        s.updateAxes(-1, 0f, 0f, 0.9f, 0f) // стик вправо
+        s.computeTargets(-1, true, out)
         assertTrue(out[FINGER_RING])
+        assertFalse(out[FINGER_MIDDLE])
         // Для правой руки оси игнорируются.
-        s.computeTargets(false, out)
+        s.computeTargets(1, false, out)
         assertFalse(out.any { it })
         s.reset()
-        assertTrue(s.pressed.none { it })
-        assertTrue(s.hatX == 0f && s.stickY == 0f)
+        s.computeTargets(-1, true, out)
+        assertFalse(out.any { it })
     }
 
     @Test

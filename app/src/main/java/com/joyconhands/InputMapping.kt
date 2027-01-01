@@ -10,21 +10,22 @@ import kotlin.math.sin
 // ============================================================
 enum class InputButton { A, B, X, Y, DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, L1, R1, L3, R3 }
 
-/** Состояние кнопок и осей одной/двух Joy-Con. */
+/** Состояние кнопок и осей каждой Joy-Con (side: -1 = левая, +1 = правая). */
 class HandInputState {
-    val pressed = BooleanArray(FINGER_COUNT)
-    var hatX = 0f
-    var hatY = 0f
-    var stickX = 0f
-    var stickY = 0f
-    private var axesHand = -1
+    private val pressed = Array(2) { BooleanArray(FINGER_COUNT) }
+    private val hatX = FloatArray(2)
+    private val hatY = FloatArray(2)
+    private val stickX = FloatArray(2)
+    private val stickY = FloatArray(2)
 
-    fun press(hand: Int, button: InputButton, down: Boolean) {
+    private fun idx(side: Int) = if (side < 0) 0 else 1
+
+    fun press(side: Int, button: InputButton, down: Boolean) {
         val finger = fingerFor(button)
-        if (finger >= 0) pressed[finger] = down
+        if (finger >= 0) pressed[idx(side)][finger] = down
     }
 
-    /** Для обеих половин одна и та же раскладка крестовины/кнопок. */
+    /** Единая раскладка для обеих половин: направление -> палец + бампер/клик стика -> мизинец. */
     fun fingerFor(button: InputButton): Int = when (button) {
         InputButton.A, InputButton.DPAD_DOWN -> FINGER_THUMB
         InputButton.Y, InputButton.DPAD_LEFT -> FINGER_INDEX
@@ -33,26 +34,28 @@ class HandInputState {
         InputButton.L1, InputButton.R1, InputButton.L3, InputButton.R3 -> FINGER_PINKY
     }
 
-    fun updateAxes(hand: Int, hx: Float, hy: Float, sx: Float, sy: Float) {
-        axesHand = hand
-        hatX = hx
-        hatY = hy
-        stickX = sx
-        stickY = sy
+    fun updateAxes(side: Int, hx: Float, hy: Float, sx: Float, sy: Float) {
+        val i = idx(side)
+        hatX[i] = hx
+        hatY[i] = hy
+        stickX[i] = sx
+        stickY[i] = sy
     }
 
     fun reset() {
-        for (i in 0 until FINGER_COUNT) pressed[i] = false
-        hatX = 0f; hatY = 0f; stickX = 0f; stickY = 0f
-        axesHand = -1
+        for (i in 0..1) {
+            for (f in 0 until FINGER_COUNT) pressed[i][f] = false
+            hatX[i] = 0f; hatY[i] = 0f; stickX[i] = 0f; stickY[i] = 0f
+        }
     }
 
-    /** Итоговый набор согнутых пальцев: кнопки + направление стика/крестовины. */
-    fun computeTargets(useAxes: Boolean, out: BooleanArray) {
-        for (i in 0 until FINGER_COUNT) out[i] = pressed[i]
+    /** Итоговый набор согнутых пальцев: кнопки + (опционально) направление стика/крестовины. */
+    fun computeTargets(side: Int, useAxes: Boolean, out: BooleanArray) {
+        val i = idx(side)
+        for (f in 0 until FINGER_COUNT) out[f] = pressed[i][f]
         if (!useAxes) return
-        val ax = if (kotlin.math.abs(stickX) > 0.45f) stickX else hatX
-        val ay = if (kotlin.math.abs(stickY) > 0.45f) stickY else hatY
+        val ax = if (kotlin.math.abs(stickX[i]) > 0.45f) stickX[i] else hatX[i]
+        val ay = if (kotlin.math.abs(stickY[i]) > 0.45f) stickY[i] else hatY[i]
         if (kotlin.math.abs(ax) > 0.5f) {
             if (ax < 0f) out[FINGER_INDEX] = true else out[FINGER_RING] = true
         }
