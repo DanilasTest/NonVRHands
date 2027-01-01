@@ -75,6 +75,7 @@ class SensorFusion {
     var quat = Quat.ID
     var offset = V3.ZERO
 
+    private var hasGyro = false
     private var lastGyroTs = 0L
     private var lastAccelTs = 0L
     private var localUp = V3(0f, 1f, 0f)
@@ -85,13 +86,14 @@ class SensorFusion {
     var offsetRange = 0.55f
 
     fun updateGyro(timestampNanos: Long, wx: Float, wy: Float, wz: Float) {
-        if (lastGyroTs != 0L && timestampNanos > lastGyroTs) {
+        if (hasGyro && timestampNanos > lastGyroTs) {
             val dt = ((timestampNanos - lastGyroTs) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.05f)
             if (dt > 0f) {
                 quat = quat.integrateLocal(V3(wx, wy, wz), dt)
             }
         }
         lastGyroTs = timestampNanos
+        hasGyro = true
     }
 
     fun updateAccel(timestampNanos: Long, ax: Float, ay: Float, az: Float) {
@@ -135,6 +137,7 @@ class SensorFusion {
     fun reset() {
         quat = Quat.ID
         offset = V3.ZERO
+        hasGyro = false
         lastGyroTs = 0L
         lastAccelTs = 0L
         localUp = V3(0f, 1f, 0f)

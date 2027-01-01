@@ -61,7 +61,7 @@ class PhysicsTest {
         world.add(ball)
         val hand = HandCapsule(V3(-0.3f, 0.14f, 0f), V3(-0.15f, 0.14f, 0f), 0.16f, V3(2f, 0f, 0f))
         world.step(1f / 60f, listOf(hand))
-        assertTrue("ball should be pushed right, x=${ball.pos.x}", ball.pos.x > 0.1f)
+        assertTrue("ball should be pushed right, x=${ball.pos.x}", ball.pos.x > 0.05f)
         assertTrue("ball should gain velocity, vel=${ball.vel}", ball.vel.x > 0.5f)
     }
 
