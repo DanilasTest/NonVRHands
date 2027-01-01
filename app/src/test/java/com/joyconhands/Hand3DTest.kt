@@ -19,9 +19,9 @@ class Hand3DTest {
         val rg = r.buildGeo()
         assertEquals(lg.fingerSegs.size, rg.fingerSegs.size)
         assertEquals(5 * 3, lg.fingerSegs.size)
-        // Большой палец левой руки направлен влево, правой — вправо.
-        assertTrue(lg.fingerSegs.first().a.x < l.worldPos.x)
-        assertTrue(rg.fingerSegs.first().a.x > r.worldPos.x)
+        // Большой палец смотрит внутрь (к центру между руками): у левой — вправо, у правой — влево.
+        assertTrue(lg.fingerSegs.first().a.x > l.worldPos.x)
+        assertTrue(rg.fingerSegs.first().a.x < r.worldPos.x)
     }
 
     @Test

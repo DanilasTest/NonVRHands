@@ -63,7 +63,7 @@ class Math3DTest {
     @Test
     fun slerpAndNlerpStayNormalized() {
         val a = Quat.ID
-        val b = Quat.fromAxisAngle(V3(0f, 1f, 0f), PI.toFloat())
+        val b = Quat(0f, 1f, 0f, 0f) // поворот на 180° вокруг Y
         val mid = Quat.slerp(a, b, 0.5f)
         assertNear(1f, mid.x * mid.x + mid.y * mid.y + mid.z * mid.z + mid.w * mid.w)
         assertVec(V3(1f, 0f, 0f), mid.rotate(V3(0f, 0f, 1f)), 1e-3f)
