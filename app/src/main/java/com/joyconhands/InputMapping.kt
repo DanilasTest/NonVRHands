@@ -8,7 +8,7 @@ import kotlin.math.sin
 // ============================================================
 // Чистая логика управления и сенсоров (без Android-зависимостей)
 // ============================================================
-enum class InputButton { A, B, X, Y, DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, L1, R1, L3, R3 }
+enum class InputButton { A, B, X, Y, DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, L1, R1, ZL, ZR, L3, R3 }
 
 /** Состояние кнопок и осей каждой Joy-Con (side: -1 = левая, +1 = правая). */
 class HandInputState {
@@ -25,13 +25,18 @@ class HandInputState {
         if (finger >= 0) pressed[idx(side)][finger] = down
     }
 
-    /** Единая раскладка для обеих половин: направление -> палец + бампер/клик стика -> мизинец. */
+    /**
+     * Единая раскладка на 4 пальца:
+     * - лицо/крестовина: низ/влево/вверх/вправо -> большой/указательный/средний/безымянный;
+     * - ZL/ZR, L/R и клик стика -> большой палец.
+     */
     fun fingerFor(button: InputButton): Int = when (button) {
         InputButton.A, InputButton.DPAD_DOWN -> FINGER_THUMB
         InputButton.Y, InputButton.DPAD_LEFT -> FINGER_INDEX
         InputButton.X, InputButton.DPAD_UP -> FINGER_MIDDLE
         InputButton.B, InputButton.DPAD_RIGHT -> FINGER_RING
-        InputButton.L1, InputButton.R1, InputButton.L3, InputButton.R3 -> FINGER_PINKY
+        InputButton.L1, InputButton.R1, InputButton.ZL, InputButton.ZR,
+        InputButton.L3, InputButton.R3 -> FINGER_THUMB
     }
 
     fun updateAxes(side: Int, hx: Float, hy: Float, sx: Float, sy: Float) {
@@ -54,14 +59,14 @@ class HandInputState {
         val i = idx(side)
         for (f in 0 until FINGER_COUNT) out[f] = pressed[i][f]
         if (!useAxes) return
-        val ax = if (kotlin.math.abs(stickX[i]) > 0.45f) stickX[i] else hatX[i]
-        val ay = if (kotlin.math.abs(stickY[i]) > 0.45f) stickY[i] else hatY[i]
-        if (kotlin.math.abs(ax) > 0.5f) {
-            if (ax < 0f) out[FINGER_INDEX] = true else out[FINGER_RING] = true
-        }
-        if (kotlin.math.abs(ay) > 0.5f) {
-            if (ay < 0f) out[FINGER_MIDDLE] = true else out[FINGER_THUMB] = true
-        }
+        // Если активна крестовина/hat — используем только её (никакого дрейфа стика).
+        val hatActive = kotlin.math.abs(hatX[i]) > 0.5f || kotlin.math.abs(hatY[i]) > 0.5f
+        val ax = if (hatActive) hatX[i] else if (kotlin.math.abs(stickX[i]) > 0.5f) stickX[i] else 0f
+        val ay = if (hatActive) hatY[i] else if (kotlin.math.abs(stickY[i]) > 0.5f) stickY[i] else 0f
+        if (ax < 0f) out[FINGER_INDEX] = true
+        if (ax > 0f) out[FINGER_RING] = true
+        if (ay < 0f) out[FINGER_MIDDLE] = true
+        if (ay > 0f) out[FINGER_THUMB] = true
     }
 }
 
@@ -84,12 +89,16 @@ class SensorFusion {
     var complementGain = 1.2f
     var accelLowPass = 6f
     var offsetRange = 0.55f
+    var gyroDeadzone = 0.015f
 
     fun updateGyro(timestampNanos: Long, wx: Float, wy: Float, wz: Float) {
         if (hasGyro && timestampNanos > lastGyroTs) {
             val dt = ((timestampNanos - lastGyroTs) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.05f)
             if (dt > 0f) {
-                quat = quat.integrateLocal(V3(wx, wy, wz), dt)
+                val w = V3(wx, wy, wz)
+                if (w.len() >= gyroDeadzone) {
+                    quat = quat.integrateLocal(w, dt)
+                }
             }
         }
         lastGyroTs = timestampNanos

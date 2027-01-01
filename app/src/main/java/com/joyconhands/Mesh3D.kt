@@ -154,7 +154,7 @@ object MeshFactory {
         }
     }
 
-    /** Полноценная мультяшная перчатка: ладонь, 5 пальцев, манжета, накладки на тыльной стороне. */
+    /** Полноценная мультяшная перчатка: ладонь, 4 пальца, манжета, накладки на тыльной стороне. */
     fun buildGlove(hand: Hand3D, out: Mesh3D) {
         val ts = if (hand.isLeft) 1f else -1f
         val q = hand.quat
@@ -174,7 +174,7 @@ object MeshFactory {
         )
 
         // Накладки на тыльной стороне кисти (фирменный вид мультяшной перчатки).
-        val padXs = floatArrayOf(ts * 0.24f, ts * 0.08f, ts * -0.09f)
+        val padXs = floatArrayOf(ts * 0.26f, ts * 0.08f, ts * -0.10f)
         for (px in padXs) {
             addEllipsoid(
                 out, origin, q, V3(px, 0.10f, -0.26f),

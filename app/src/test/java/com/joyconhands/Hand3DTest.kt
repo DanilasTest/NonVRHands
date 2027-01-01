@@ -18,7 +18,7 @@ class Hand3DTest {
         val lg = l.buildGeo()
         val rg = r.buildGeo()
         assertEquals(lg.fingerSegs.size, rg.fingerSegs.size)
-        assertEquals(5 * 3, lg.fingerSegs.size)
+        assertEquals(4 * 3, lg.fingerSegs.size)
         // Большой палец смотрит внутрь (к центру между руками): у левой — вправо, у правой — влево.
         assertTrue(lg.fingerSegs.first().a.x > l.worldPos.x)
         assertTrue(rg.fingerSegs.first().a.x < r.worldPos.x)
@@ -27,14 +27,14 @@ class Hand3DTest {
     @Test
     fun fingersSmoothlyCurlTowardTargets() {
         val hand = Hand3D(false)
-        hand.setTargets(booleanArrayOf(true, false, true, false, true))
-        assertTrue(hand.target[0] == 1f && hand.target[2] == 1f && hand.target[4] == 1f)
-        assertTrue(hand.target[1] == 0f)
+        hand.setTargets(booleanArrayOf(true, false, true, false))
+        assertTrue(hand.target[0] == 1f && hand.target[2] == 1f)
+        assertTrue(hand.target[1] == 0f && hand.target[3] == 0f)
         val dt = 1f / 60f
         repeat(60) { hand.update(dt) }
         assertEquals(1f, hand.curl[0], 0.02f)
         assertEquals(0f, hand.curl[1], 0.02f)
-        assertEquals(1f, hand.curl[4], 0.02f)
+        assertEquals(0f, hand.curl[3], 0.02f)
         // Согнутый палец не должен уходить далеко от ладони.
         val geo = hand.buildGeo()
         val extended = Hand3D(false).apply {
@@ -67,20 +67,20 @@ class Hand3DTest {
     }
 
     @Test
-    fun setTargetsIgnoresUnusedSlotsAndResetsOthers() {
+    fun setTargetsResetsMissingFingers() {
         val hand = Hand3D(true)
-        hand.setTargets(booleanArrayOf(true, true, false, false, true))
-        assertTrue(hand.target[4] == 1f)
+        hand.setTargets(booleanArrayOf(true, true, false, true))
+        assertTrue(hand.target[3] == 1f)
         hand.setTargets(booleanArrayOf(true))
         assertFalse(hand.target[1] > 0f)
-        assertFalse(hand.target[4] > 0f)
+        assertFalse(hand.target[3] > 0f)
     }
 
     @Test
-    fun collisionCapsulesCoverPalmAndFiveFingers() {
+    fun collisionCapsulesCoverPalmAndFourFingers() {
         val hand = Hand3D(false)
         val caps = hand.collisionCapsules(1f, V3(1f, 0f, 0f))
-        assertEquals(1 + 5 * 3, caps.size)
+        assertEquals(1 + 4 * 3, caps.size)
         assertTrue(caps.all { it.vel == V3(1f, 0f, 0f) })
         assertTrue(caps.any { it.radius > 0.3f })
     }

@@ -150,11 +150,11 @@ class PhysicsWorld {
     fun resetDemo() {
         bodies.clear()
         // Шарик
-        bodies.add(RigidBody(Shape.Sphere, V3(-0.65f, 0.9f, 0.1f), Quat.ID, mass = 1f, restitution = 0.45f))
+        bodies.add(RigidBody(Shape.Sphere, V3(-0.72f, 0.9f, 0f), Quat.ID, mass = 1f, restitution = 0.45f))
         // Кубик
-        bodies.add(RigidBody(Shape.Box(0.18f, 0.18f, 0.18f), V3(0f, 1.2f, -0.1f), Quat.ID, mass = 1.4f, restitution = 0.25f))
+        bodies.add(RigidBody(Shape.Box(0.18f, 0.18f, 0.18f), V3(0f, 1.15f, 0f), Quat.ID, mass = 1.4f, restitution = 0.25f))
         // Треугольник
-        bodies.add(RigidBody(Shape.TriPrism(0.26f, 0.07f), V3(0.68f, 1.05f, 0.15f), Quat.ID, mass = 1.1f, restitution = 0.25f))
+        bodies.add(RigidBody(Shape.TriPrism(0.26f, 0.07f), V3(0.72f, 1.0f, 0f), Quat.ID, mass = 1.1f, restitution = 0.25f))
     }
 
     fun step(dt: Float, handCapsules: List<HandCapsule>, substeps: Int = 2) {

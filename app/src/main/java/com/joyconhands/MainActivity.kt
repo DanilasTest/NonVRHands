@@ -34,16 +34,17 @@ class HandView(context: Context) : View(context) {
     private val physics = PhysicsWorld()
     private val renderer = SceneRenderer(density)
     private val camera = Camera()
-    private val rig = CameraRig()
+    private val rig = CameraRig().apply { target = V3(0f, 0.90f, 0f) }
     private val inputState = HandInputState()
     private val leftFusion = SensorFusion()
     private val rightFusion = SensorFusion()
 
     private val leftTargets = BooleanArray(FINGER_COUNT)
     private val rightTargets = BooleanArray(FINGER_COUNT)
-    private val capsules = ArrayList<HandCapsule>(32)
+    private val capsules = ArrayList<HandCapsule>(24)
 
     private val inputManager = context.getSystemService(Context.INPUT_SERVICE) as InputManager
+    private val phoneSensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
 
     private var leftDevice: InputDevice? = null
     private var rightDevice: InputDevice? = null
@@ -51,6 +52,11 @@ class HandView(context: Context) : View(context) {
     private var rightSensorManager: SensorManager? = null
     private var leftSensorsBound = false
     private var rightSensorsBound = false
+    private var phoneSensorsBound = false
+    private var leftFallback = false
+    private var rightFallback = false
+    private var leftSensorSource = SRC_NONE
+    private var rightSensorSource = SRC_NONE
     private var deviceListenerRegistered = false
 
     private var prevLeftPos = leftHand.worldPos
@@ -63,26 +69,36 @@ class HandView(context: Context) : View(context) {
     private var hudTimer = 0f
     private var hudLines: List<Pair<String, Boolean>> = emptyList()
 
-    private val leftSensorListener = makeSensorListener(leftFusion)
-    private val rightSensorListener = makeSensorListener(rightFusion)
+    private fun applySensorEvent(fusion: SensorFusion, event: SensorEvent) {
+        when (event.sensor.type) {
+            Sensor.TYPE_GYROSCOPE, Sensor.TYPE_GYROSCOPE_UNCALIBRATED -> fusion.updateGyro(
+                event.timestamp,
+                event.values[0], event.values[1], event.values[2]
+            )
+            Sensor.TYPE_ACCELEROMETER -> fusion.updateAccel(
+                event.timestamp,
+                event.values[0], event.values[1], event.values[2]
+            )
+        }
+    }
 
     private fun makeSensorListener(fusion: SensorFusion): SensorEventListener =
         object : SensorEventListener {
-            override fun onSensorChanged(event: SensorEvent) {
-                when (event.sensor.type) {
-                    Sensor.TYPE_GYROSCOPE -> fusion.updateGyro(
-                        event.timestamp,
-                        event.values[0], event.values[1], event.values[2]
-                    )
-                    Sensor.TYPE_ACCELEROMETER -> fusion.updateAccel(
-                        event.timestamp,
-                        event.values[0], event.values[1], event.values[2]
-                    )
-                }
-            }
-
+            override fun onSensorChanged(event: SensorEvent) = applySensorEvent(fusion, event)
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
         }
+
+    private val leftSensorListener = makeSensorListener(leftFusion)
+    private val rightSensorListener = makeSensorListener(rightFusion)
+
+    private val phoneSensorListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (leftFallback && leftSensorSource == SRC_PHONE) applySensorEvent(leftFusion, event)
+            if (rightFallback && rightSensorSource == SRC_PHONE) applySensorEvent(rightFusion, event)
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
 
     private val inputDeviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) = refreshDevices()
@@ -124,8 +140,13 @@ class HandView(context: Context) : View(context) {
         if (!running) return
         running = false
         Choreographer.getInstance().removeFrameCallback(frameCallback)
-        unbindSensors(left = true)
-        unbindSensors(left = false)
+        unbindControllerSensors(left = true)
+        unbindControllerSensors(left = false)
+        leftFallback = false
+        rightFallback = false
+        leftSensorSource = SRC_NONE
+        rightSensorSource = SRC_NONE
+        updatePhoneSensors()
         if (deviceListenerRegistered) {
             try {
                 inputManager.unregisterInputDeviceListener(inputDeviceListener)
@@ -134,6 +155,7 @@ class HandView(context: Context) : View(context) {
         }
         inputState.reset()
         syncInputTargets()
+        updateHud()
     }
 
     private val frameCallback = object : Choreographer.FrameCallback {
@@ -205,32 +227,46 @@ class HandView(context: Context) : View(context) {
             name.contains("joy") || name.contains("nintendo")
     }
 
-    private fun nameSide(lowerName: String): Int = when {
-        lowerName.contains("left") || lowerName.contains("(l)") ||
-            lowerName.contains("joy-con l") || lowerName.endsWith(" l") -> -1
-        lowerName.contains("right") || lowerName.contains("(r)") ||
-            lowerName.contains("joy-con r") || lowerName.endsWith(" r") -> 1
-        else -> 0
+    private fun nameSide(lowerName: String): Int {
+        val hasL = lowerName.contains("(l)") || lowerName.contains("joy-con l") ||
+            lowerName.contains("joycon l") || lowerName.endsWith(" l") || lowerName.contains("left")
+        val hasR = lowerName.contains("(r)") || lowerName.contains("joy-con r") ||
+            lowerName.contains("joycon r") || lowerName.endsWith(" r") || lowerName.contains("right")
+        return when {
+            hasL && !hasR -> -1
+            hasR && !hasL -> 1
+            else -> 0
+        }
     }
 
     fun refreshDevices() {
-        var lDev: InputDevice? = null
-        var rDev: InputDevice? = null
-        val unspecified = ArrayList<InputDevice>(2)
+        val candidates = ArrayList<InputDevice>(4)
         try {
             for (id in InputDevice.getDeviceIds()) {
                 val dev = InputDevice.getDevice(id) ?: continue
-                if (!isGameDevice(dev)) continue
-                val side = nameSide((dev.name ?: "").lowercase())
-                when (side) {
-                    -1 -> if (lDev == null) lDev = dev
-                    1 -> if (rDev == null) rDev = dev
-                    else -> if (unspecified.size < 4) unspecified.add(dev)
-                }
+                if (isGameDevice(dev)) candidates.add(dev)
             }
         } catch (_: Throwable) {}
-        for (dev in unspecified) {
-            if (lDev == null) lDev = dev else if (rDev == null) rDev = dev
+
+        var lDev: InputDevice? = null
+        var rDev: InputDevice? = null
+        // 1. Явные имена (Joy-Con (L)/(R), Left/Right).
+        for (d in candidates) {
+            when (nameSide((d.name ?: "").lowercase())) {
+                -1 -> if (lDev == null) lDev = d
+                1 -> if (rDev == null) rDev = d
+            }
+        }
+        // 2. Сохраняем уже назначенные стороны, если устройство всё ещё подключено.
+        for (d in candidates) {
+            if (lDev == null && d.id == leftDevice?.id) lDev = d
+            if (rDev == null && d.id == rightDevice?.id) rDev = d
+        }
+        // 3. Неопознанные устройства распределяем по свободным сторонам.
+        for (d in candidates) {
+            if (d.id == lDev?.id || d.id == rDev?.id) continue
+            if (nameSide((d.name ?: "").lowercase()) != 0) continue
+            if (lDev == null) lDev = d else if (rDev == null) rDev = d
         }
         updateLeftDevice(lDev)
         updateRightDevice(rDev)
@@ -240,45 +276,77 @@ class HandView(context: Context) : View(context) {
     private fun updateLeftDevice(dev: InputDevice?) {
         val same = dev?.id == leftDevice?.id
         if (!same) {
-            unbindSensors(left = true)
+            unbindControllerSensors(left = true)
             leftDevice = dev
             leftFusion.reset()
         }
-        if (running && !leftSensorsBound) bindSensors(left = true)
+        if (running) ensureSideSensors(left = true)
     }
 
     private fun updateRightDevice(dev: InputDevice?) {
         val same = dev?.id == rightDevice?.id
         if (!same) {
-            unbindSensors(left = false)
+            unbindControllerSensors(left = false)
             rightDevice = dev
             rightFusion.reset()
         }
-        if (running && !rightSensorsBound) bindSensors(left = false)
+        if (running) ensureSideSensors(left = false)
     }
 
-    private fun bindSensors(left: Boolean) {
-        if (Build.VERSION.SDK_INT < 31) return
+    /** Привязывает сенсоры Joy-Con; при их отсутствии включает резерв с телефона. */
+    private fun ensureSideSensors(left: Boolean) {
+        if (!running) return
+        val already = if (left) leftSensorsBound else rightSensorsBound
+        var source = SRC_NONE
+        if (already) {
+            source = SRC_CONTROLLER
+            if (left) leftFallback = false else rightFallback = false
+        } else {
+            val ok = bindControllerSensors(left)
+            if (ok) {
+                source = SRC_CONTROLLER
+                if (left) leftFallback = false else rightFallback = false
+            } else {
+                if (left) leftFallback = true else rightFallback = true
+            }
+        }
+        updatePhoneSensors()
+        if (source == SRC_NONE) {
+            val fallback = if (left) leftFallback else rightFallback
+            source = if (fallback && phoneSensorsBound) SRC_PHONE else SRC_NONE
+        }
+        if (left) leftSensorSource = source else rightSensorSource = source
+    }
+
+    private fun bindControllerSensors(left: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < 31) return false
         val dev = if (left) leftDevice else rightDevice
-        if (dev == null) return
-        try {
-            val sm = dev.sensorManager ?: return
+        if (dev == null) return false
+        return try {
+            val sm = dev.sensorManager ?: return false
             val listener = if (left) leftSensorListener else rightSensorListener
-            if (left) leftSensorManager = sm else rightSensorManager = sm
-            var registered = false
-            sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
-                if (sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME)) registered = true
-            }
+            val gyro = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+                ?: sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
+                ?: return false
+            if (!sm.registerListener(listener, gyro, SensorManager.SENSOR_DELAY_GAME)) return false
             sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
-                if (sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME)) registered = true
+                sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_GAME)
             }
-            if (left) leftSensorsBound = registered else rightSensorsBound = registered
+            if (left) {
+                leftSensorManager = sm
+                leftSensorsBound = true
+            } else {
+                rightSensorManager = sm
+                rightSensorsBound = true
+            }
+            true
         } catch (_: Throwable) {
             if (left) leftSensorsBound = false else rightSensorsBound = false
+            false
         }
     }
 
-    private fun unbindSensors(left: Boolean) {
+    private fun unbindControllerSensors(left: Boolean) {
         val sm = if (left) leftSensorManager else rightSensorManager
         val listener = if (left) leftSensorListener else rightSensorListener
         if (sm != null) {
@@ -292,6 +360,37 @@ class HandView(context: Context) : View(context) {
         } else {
             rightSensorManager = null
             rightSensorsBound = false
+        }
+    }
+
+    private fun updatePhoneSensors() {
+        val need = running && (leftFallback || rightFallback)
+        if (need && !phoneSensorsBound) {
+            try {
+                val gyro = phoneSensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+                    ?: phoneSensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
+                if (gyro != null) {
+                    val ok = phoneSensorManager.registerListener(
+                        phoneSensorListener, gyro, SensorManager.SENSOR_DELAY_GAME
+                    )
+                    if (ok) {
+                        phoneSensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+                            phoneSensorManager.registerListener(
+                                phoneSensorListener, it, SensorManager.SENSOR_DELAY_GAME
+                            )
+                        }
+                        phoneSensorsBound = true
+                    }
+                }
+            } catch (_: Throwable) {
+                phoneSensorsBound = false
+            }
+        }
+        if (!need && phoneSensorsBound) {
+            try {
+                phoneSensorManager.unregisterListener(phoneSensorListener)
+            } catch (_: Throwable) {}
+            phoneSensorsBound = false
         }
     }
 
@@ -316,8 +415,12 @@ class HandView(context: Context) : View(context) {
         KeyEvent.KEYCODE_DPAD_DOWN -> InputButton.DPAD_DOWN
         KeyEvent.KEYCODE_DPAD_LEFT -> InputButton.DPAD_LEFT
         KeyEvent.KEYCODE_DPAD_RIGHT -> InputButton.DPAD_RIGHT
-        KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_L2, KeyEvent.KEYCODE_BUTTON_THUMBL -> InputButton.L1
-        KeyEvent.KEYCODE_BUTTON_R1, KeyEvent.KEYCODE_BUTTON_R2, KeyEvent.KEYCODE_BUTTON_THUMBR -> InputButton.R1
+        KeyEvent.KEYCODE_BUTTON_L1 -> InputButton.L1
+        KeyEvent.KEYCODE_BUTTON_R1 -> InputButton.R1
+        KeyEvent.KEYCODE_BUTTON_L2 -> InputButton.ZL
+        KeyEvent.KEYCODE_BUTTON_R2 -> InputButton.ZR
+        KeyEvent.KEYCODE_BUTTON_THUMBL -> InputButton.L3
+        KeyEvent.KEYCODE_BUTTON_THUMBR -> InputButton.R3
         else -> null
     }
 
@@ -361,17 +464,21 @@ class HandView(context: Context) : View(context) {
     // ------------------------------------------------------------
     // HUD и отрисовка
     // ------------------------------------------------------------
+    private fun sensorLabel(source: Int): String = when (source) {
+        SRC_CONTROLLER -> "джойкон"
+        SRC_PHONE -> "телефон"
+        else -> "нет"
+    }
+
     private fun updateHud() {
         val lName = leftDevice?.name ?: "нет"
         val rName = rightDevice?.name ?: "нет"
-        val sensorL = if (leftSensorsBound) "OK" else "—"
-        val sensorR = if (rightSensorsBound) "OK" else "—"
         hudLines = listOf(
-            "L: $lName   R: $rName   гиро: $sensorL/$sensorR" to true,
-            "ЛЕВАЯ: стик/крест — 4 пальца, L1/SL — мизинец" to false,
-            "ПРАВАЯ: Y указ · X сред · B безым · A больш · R1/SR мизинец" to false,
-            "Камера: центр двух рук + поворот по гироскопу" to false,
-            "Физика: шарик · кубик · треугольник на платформе" to false
+            "L: $lName   R: $rName" to true,
+            "Гиро: L=${sensorLabel(leftSensorSource)}  R=${sensorLabel(rightSensorSource)}" to false,
+            "ЛЕВАЯ: крест/стик ↑сред ←указ →безым ↓больш · ZL больш" to false,
+            "ПРАВАЯ: Y указ · X сред · B безым · A больш · ZR больш" to false,
+            "Камера: центр двух рук + поворот по гироскопу" to false
         )
     }
 
@@ -386,6 +493,12 @@ class HandView(context: Context) : View(context) {
 
         renderer.draw(canvas, camera, leftHand, rightHand, physics, gloveScale)
         renderer.drawHud(canvas, hudLines, w, h)
+    }
+
+    companion object {
+        private const val SRC_NONE = 0
+        private const val SRC_CONTROLLER = 1
+        private const val SRC_PHONE = 2
     }
 }
 
@@ -448,9 +561,9 @@ class MainActivity : Activity() {
         return super.dispatchKeyEvent(event)
     }
 
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (::handView.isInitialized && handView.handleMotionEvent(event)) return true
-        return super.onGenericMotionEvent(event)
+        return super.dispatchGenericMotionEvent(event)
     }
 
     @Suppress("DEPRECATION")

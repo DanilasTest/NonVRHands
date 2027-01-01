@@ -10,20 +10,39 @@ import kotlin.math.abs
 class InputAndSensorTest {
 
     @Test
-    fun buttonMappingCoversFiveFingers() {
+    fun buttonMappingCoversFourFingers() {
         val s = HandInputState()
         s.press(1, InputButton.A, true)
         s.press(1, InputButton.Y, true)
         s.press(1, InputButton.X, true)
         s.press(1, InputButton.B, true)
-        s.press(1, InputButton.R1, true)
         val out = BooleanArray(FINGER_COUNT)
         s.computeTargets(1, useAxes = false, out = out)
         assertTrue(out.all { it })
+        assertTrue(out.size == 4)
         s.press(1, InputButton.X, false)
         s.computeTargets(1, false, out)
         assertFalse(out[FINGER_MIDDLE])
-        assertTrue(out[FINGER_PINKY])
+        assertTrue(out[FINGER_INDEX] && out[FINGER_RING] && out[FINGER_THUMB])
+    }
+
+    @Test
+    fun zlAndZrCurlThumbOnly() {
+        val s = HandInputState()
+        val out = BooleanArray(FINGER_COUNT)
+        s.press(-1, InputButton.ZL, true)
+        s.computeTargets(-1, false, out)
+        assertTrue(out[FINGER_THUMB])
+        assertFalse(out[FINGER_INDEX] || out[FINGER_MIDDLE] || out[FINGER_RING])
+        s.press(-1, InputButton.ZL, false)
+        s.press(1, InputButton.ZR, true)
+        s.computeTargets(1, false, out)
+        assertTrue(out[FINGER_THUMB])
+        assertFalse(out[FINGER_INDEX] || out[FINGER_MIDDLE] || out[FINGER_RING])
+        // L1/R1 и клик стика тоже дают большой палец, а не удалённый мизинец.
+        s.press(1, InputButton.R1, true)
+        s.computeTargets(1, false, out)
+        assertTrue(out[FINGER_THUMB])
     }
 
     @Test
@@ -44,6 +63,27 @@ class InputAndSensorTest {
         s.reset()
         s.computeTargets(-1, true, out)
         assertFalse(out.any { it })
+    }
+
+    @Test
+    fun hatHasPriorityOverStickDrift() {
+        val s = HandInputState()
+        val out = BooleanArray(FINGER_COUNT)
+        // D-pad вверх + дрейф стика вправо — должен согнуться только средний палец.
+        s.updateAxes(-1, 0f, -1f, 0.7f, 0.1f)
+        s.computeTargets(-1, true, out)
+        assertTrue(out[FINGER_MIDDLE])
+        assertFalse(out[FINGER_RING] || out[FINGER_INDEX] || out[FINGER_THUMB])
+        // Все 4 направления крестовины.
+        s.updateAxes(-1, 1f, 0f, 0f, 0f)
+        s.computeTargets(-1, true, out)
+        assertTrue(out[FINGER_RING])
+        s.updateAxes(-1, -1f, 0f, 0f, 0f)
+        s.computeTargets(-1, true, out)
+        assertTrue(out[FINGER_INDEX])
+        s.updateAxes(-1, 0f, 1f, 0f, 0f)
+        s.computeTargets(-1, true, out)
+        assertTrue(out[FINGER_THUMB])
     }
 
     @Test

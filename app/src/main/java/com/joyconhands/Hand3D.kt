@@ -4,17 +4,16 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 // ============================================================
-// 3D-геометрия мультяшной перчатки (5 пальцев)
+// 3D-геометрия мультяшной перчатки (4 пальца: большой, указательный, средний, безымянный)
 // ============================================================
 data class Sphere3(val c: V3, val rx: Float, val ry: Float, val rz: Float)
 data class Seg3(val a: V3, val b: V3, val rA: Float, val rB: Float)
 
-const val FINGER_COUNT = 5
+const val FINGER_COUNT = 4
 const val FINGER_THUMB = 0
 const val FINGER_INDEX = 1
 const val FINGER_MIDDLE = 2
 const val FINGER_RING = 3
-const val FINGER_PINKY = 4
 
 class HandGeo {
     val palmSpheres = ArrayList<Sphere3>()
@@ -35,7 +34,7 @@ class Hand3D(val isLeft: Boolean) {
     /** Ориентация от гироскопа (мировые оси). */
     var quat = Quat.ID
 
-    /** Сглаженные и целевые сгибы 5 пальцев: 0=большой ... 4=мизинец. */
+    /** Сглаженные и целевые сгибы 4 пальцев: 0=большой, 1=указательный, 2=средний, 3=безымянный. */
     val curl = FloatArray(FINGER_COUNT)
     val target = FloatArray(FINGER_COUNT)
 
@@ -82,18 +81,18 @@ class Hand3D(val isLeft: Boolean) {
         geo.cuffB = toWorld(V3(0f, -0.70f, 0f) * sc)
         geo.cuffR = 0.30f * sc
 
-        // 5 пальцев: 0=большой, 1=указательный, 2=средний, 3=безымянный, 4=мизинец.
-        val baseX = floatArrayOf(ts * 0.43f, ts * 0.29f, ts * 0.11f, ts * -0.09f, ts * -0.27f)
-        val baseY = floatArrayOf(-0.14f, 0.16f, 0.19f, 0.17f, 0.12f)
-        val baseZ = floatArrayOf(0.07f, 0f, 0f, 0f, 0.01f)
-        val spread = floatArrayOf(ts * -0.95f, ts * -0.05f, ts * -0.01f, ts * 0.04f, ts * 0.12f)
-        val radius = floatArrayOf(0.120f, 0.108f, 0.114f, 0.106f, 0.094f)
+        // 4 пальца: 0=большой, 1=указательный, 2=средний, 3=безымянный.
+        // Раскладка ровная и зеркально-симметричная для левой и правой руки.
+        val baseX = floatArrayOf(ts * 0.42f, ts * 0.26f, ts * 0.08f, ts * -0.10f)
+        val baseY = floatArrayOf(-0.14f, 0.17f, 0.20f, 0.18f)
+        val baseZ = floatArrayOf(0.07f, 0f, 0f, 0f)
+        val spread = floatArrayOf(ts * -0.95f, ts * -0.04f, ts * 0.0f, ts * 0.04f)
+        val radius = floatArrayOf(0.122f, 0.112f, 0.116f, 0.108f)
         val lengths = arrayOf(
             floatArrayOf(0.25f, 0.21f, 0.17f),
             floatArrayOf(0.30f, 0.24f, 0.20f),
             floatArrayOf(0.33f, 0.26f, 0.21f),
-            floatArrayOf(0.30f, 0.24f, 0.19f),
-            floatArrayOf(0.24f, 0.19f, 0.16f)
+            floatArrayOf(0.30f, 0.24f, 0.19f)
         )
 
         for (f in 0 until FINGER_COUNT) {
