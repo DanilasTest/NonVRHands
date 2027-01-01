@@ -158,8 +158,8 @@ class HybridControlTest {
         buf[3] = (0x08 or 0x80).toByte() // A + ZR
         buf[4] = 0x08.toByte() // L3
         buf[5] = 0x80.toByte() // ZL
-        buf[6] = 0x00; buf[7] = 0x08; buf[8] = 0x80 // левый стик в центре
-        buf[9] = 0x00; buf[10] = 0x08; buf[11] = 0x80 // правый стик в центре
+        buf[6] = 0x00; buf[7] = 0x08; buf[8] = 0x80.toByte() // левый стик в центре
+        buf[9] = 0x00; buf[10] = 0x08; buf[11] = 0x80.toByte() // правый стик в центре
         putInt16(buf, 19, 1000)
         putInt16(buf, 21, -2000)
         putInt16(buf, 23, 500)
