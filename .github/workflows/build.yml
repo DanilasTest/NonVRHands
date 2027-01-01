@@ -26,7 +26,7 @@ jobs:
         run: |
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           yes | sdkmanager --licenses || true
-          sdkmanager "platforms;android-33" "build-tools;33.0.0" "platform-tools"
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
 
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
@@ -44,8 +44,8 @@ jobs:
           EXIT_CODE=${PIPESTATUS[0]}
           echo "=== Gradle exit code: $EXIT_CODE ==="
           if [ $EXIT_CODE -ne 0 ]; then
-            echo "=== LAST 50 LINES OF BUILD LOG ==="
-            tail -n 50 build.log
+            echo "=== LAST 80 LINES OF BUILD LOG ==="
+            tail -n 80 build.log
             echo "::error title=Gradle build failed::See the log above for details."
             exit $EXIT_CODE
           fi
