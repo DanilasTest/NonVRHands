@@ -37,7 +37,29 @@ jobs:
         run: gradle wrapper --gradle-version 8.7
 
       - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee test.log
+          EXIT_CODE=${PIPESTATUS[0]}
+          if [ $EXIT_CODE -ne 0 ]; then
+            python3 - <<'PY'
+          import glob, re, xml.etree.ElementTree as ET
+          for ln in open('test.log', errors='ignore').read().splitlines():
+              if re.search(r'(FAILED|e: |error:|Exception|expected:)', ln):
+                  print('::error::' + ln[:500])
+          for f in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
+              try:
+                  r = ET.parse(f).getroot()
+                  for tc in r.iter('testcase'):
+                      for fl in list(tc.findall('failure')) + list(tc.findall('error')):
+                          msg = (fl.get('message') or fl.text or '')[:500].replace('\n', ' ')
+                          print('::error title=%s::%s' % (tc.get('name'), msg))
+              except Exception:
+                  pass
+          PY
+            exit $EXIT_CODE
+          fi
 
       - name: Build Debug APK
         shell: bash
