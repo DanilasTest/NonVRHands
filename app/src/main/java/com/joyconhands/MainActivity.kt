@@ -114,8 +114,8 @@ class HandGeo {
 
 class Hand3D(val isLeft: Boolean) {
     val basePos = V3(if (isLeft) -0.85f else 0.85f, 0.02f, 0f)
-    val offset = V3(0f, 0f, 0f)
-    val quat = Quat.ID
+    var offset = V3(0f, 0f, 0f) // смещение от акселерометра
+    var quat = Quat.ID            // поворот от гироскопа
     val curl = FloatArray(4)
     val target = FloatArray(4)
 
@@ -128,19 +128,25 @@ class Hand3D(val isLeft: Boolean) {
         for (i in 0..3) curl[i] += (target[i] - curl[i]) * k
     }
 
+    private fun xform(local: V3): V3 {
+        return basePos + offset + quat.rotate(local)
+    }
+
     fun buildGeo(): HandGeo {
         val geo = HandGeo()
         val ts = if (isLeft) 1f else -1f
-        val p0 = basePos + offset
 
-        geo.palmSpheres.add(Sphere3(p0 + V3(0f, -0.12f, 0f), 0.48f, 0.42f, 0.46f))
-        geo.palmSpheres.add(Sphere3(p0 + V3(0f, -0.35f, 0.01f), 0.38f, 0.26f, 0.34f))
-        geo.palmSpheres.add(Sphere3(p0 + V3(ts * 0.27f, -0.18f, 0.08f), 0.25f, 0.30f, 0.28f))
+        // Ладонь (объёмная)
+        geo.palmSpheres.add(Sphere3(xform(V3(0f, -0.12f, 0f)), 0.48f, 0.42f, 0.46f))
+        geo.palmSpheres.add(Sphere3(xform(V3(0f, -0.35f, 0.01f)), 0.38f, 0.26f, 0.34f))
+        geo.palmSpheres.add(Sphere3(xform(V3(ts * 0.27f, -0.18f, 0.08f)), 0.25f, 0.30f, 0.28f))
 
-        geo.cuffA = p0 + V3(0f, -0.42f, 0f)
-        geo.cuffB = p0 + V3(0f, -0.72f, 0f)
+        // Манжета
+        geo.cuffA = xform(V3(0f, -0.42f, 0f))
+        geo.cuffB = xform(V3(0f, -0.72f, 0f))
         geo.cuffR = 0.30f
 
+        // 4 пальца: 0=большой, 1=указательный, 2=средний, 3=безымянный
         val baseX = floatArrayOf(ts * 0.42f, ts * 0.28f, ts * 0.10f, ts * -0.10f)
         val baseY = floatArrayOf(-0.16f, 0.20f, 0.23f, 0.21f)
         val baseZ = floatArrayOf(0.06f, 0f, 0f, 0f)
@@ -182,7 +188,7 @@ class Hand3D(val isLeft: Boolean) {
 
                 val rA = radius[f] * (1f - j * 0.08f)
                 val rB = radius[f] * (1f - (j + 1) * 0.075f)
-                geo.fingerSegs.add(Seg3(p0 + p, p0 + next, rA, rB))
+                geo.fingerSegs.add(Seg3(xform(p), xform(next), rA, rB))
                 p = next
             }
         }
@@ -408,7 +414,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         if (lDev != leftDevice) {
             leftDevice = lDev
             leftSensorManager?.let { unregisterSensors(it, leftSensorListener) }
-            // ИСПРАВЛЕНО: используем свойство sensorManager вместо getSensorManager()
             leftSensorManager = if (Build.VERSION.SDK_INT >= 31 && lDev != null) {
                 lDev.sensorManager
             } else null
@@ -417,7 +422,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         if (rDev != rightDevice) {
             rightDevice = rDev
             rightSensorManager?.let { unregisterSensors(it, rightSensorListener) }
-            // ИСПРАВЛЕНО: используем свойство sensorManager вместо getSensorManager()
             rightSensorManager = if (Build.VERSION.SDK_INT >= 31 && rDev != null) {
                 rDev.sensorManager
             } else null
@@ -481,18 +485,18 @@ class HandView(context: Context) : View(context), SensorEventListener {
     }
 
     private fun mapRight(kc: Int): Int = when (kc) {
-        KeyEvent.KEYCODE_BUTTON_X -> 2
-        KeyEvent.KEYCODE_BUTTON_Y -> 1
-        KeyEvent.KEYCODE_BUTTON_A -> 3
-        KeyEvent.KEYCODE_BUTTON_B -> 0
+        KeyEvent.KEYCODE_BUTTON_X -> 2 // верх -> средний
+        KeyEvent.KEYCODE_BUTTON_Y -> 1 // лево -> указательный
+        KeyEvent.KEYCODE_BUTTON_A -> 3 // право -> безымянный
+        KeyEvent.KEYCODE_BUTTON_B -> 0 // низ -> большой
         else -> -1
     }
 
     private fun mapLeft(kc: Int): Int = when (kc) {
-        KeyEvent.KEYCODE_DPAD_UP -> 2
-        KeyEvent.KEYCODE_DPAD_LEFT -> 1
-        KeyEvent.KEYCODE_DPAD_RIGHT -> 3
-        KeyEvent.KEYCODE_DPAD_DOWN -> 0
+        KeyEvent.KEYCODE_DPAD_UP -> 2 // верх -> средний
+        KeyEvent.KEYCODE_DPAD_LEFT -> 1 // лево -> указательный
+        KeyEvent.KEYCODE_DPAD_RIGHT -> 3 // право -> безымянный
+        KeyEvent.KEYCODE_DPAD_DOWN -> 0 // низ -> большой
         else -> -1
     }
 
@@ -515,10 +519,10 @@ class HandView(context: Context) : View(context), SensorEventListener {
             leftHat[3] = hx > 0.5f
 
             val t = BooleanArray(4)
-            t[0] = leftHeld[0] || leftHat[1]
-            t[1] = leftHeld[1] || leftHat[2]
-            t[2] = leftHeld[2] || leftHat[0]
-            t[3] = leftHeld[3] || leftHat[3]
+            t[0] = leftHeld[0] || leftHat[1] // низ -> большой
+            t[1] = leftHeld[1] || leftHat[2] // лево -> указательный
+            t[2] = leftHeld[2] || leftHat[0] // верх -> средний
+            t[3] = leftHeld[3] || leftHat[3] // право -> безымянный
             leftHand.setTargets(t)
             return true
         } else {
