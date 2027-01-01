@@ -288,7 +288,7 @@ class UsbJoyConManager(
         onChanged()
 
         val thread = Thread {
-            val buf = ByteArray(UsbJoyConProtocol.REPORT_SIZE)
+            val buf = ByteArray(JoyConUsbProtocol.REPORT_SIZE)
             while (c.active && running) {
                 val n = try {
                     c.connection.bulkTransfer(c.inEp, buf, buf.size, 200)
