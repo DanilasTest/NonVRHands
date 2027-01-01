@@ -32,73 +32,6 @@ import kotlin.math.sqrt
 import kotlin.math.tan
 
 // ============================================================
-// Математика
-// ============================================================
-data class V3(val x: Float, val y: Float, val z: Float) {
-    operator fun plus(o: V3) = V3(x + o.x, y + o.y, z + o.z)
-    operator fun minus(o: V3) = V3(x - o.x, y - o.y, z - o.z)
-    operator fun times(s: Float) = V3(x * s, y * s, z * s)
-    fun dot(o: V3) = x * o.x + y * o.y + z * o.z
-    fun cross(o: V3) = V3(y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x)
-    fun len() = sqrt(x * x + y * y + z * z)
-    fun norm(): V3 {
-        val l = len()
-        return if (l > 1e-5f) V3(x / l, y / l, z / l) else V3(0f, 0f, 1f)
-    }
-}
-
-data class Quat(val x: Float, val y: Float, val z: Float, val w: Float) {
-    fun norm(): Quat {
-        val l = sqrt(x * x + y * y + z * z + w * w)
-        return if (l > 1e-6f) Quat(x / l, y / l, z / l, w / l) else ID
-    }
-
-    fun mul(o: Quat): Quat = Quat(
-        w * o.x + x * o.w + y * o.z - z * o.y,
-        w * o.y - x * o.z + y * o.w + z * o.x,
-        w * o.z + x * o.y - y * o.x + z * o.w,
-        w * o.w - x * o.x - y * o.y - z * o.z
-    ).norm()
-
-    fun rotate(v: V3): V3 {
-        val qv = V3(x, y, z)
-        val t = qv.cross(v) * 2f
-        return v + t * w + qv.cross(t)
-    }
-
-    companion object {
-        val ID = Quat(0f, 0f, 0f, 1f)
-
-        fun fromAxisAngle(axis: V3, angle: Float): Quat {
-            val a = axis.norm()
-            val s = sin(angle / 2f)
-            val c = cos(angle / 2f)
-            return Quat(a.x * s, a.y * s, a.z * s, c).norm()
-        }
-
-        fun nlerp(a: Quat, b: Quat, t: Float): Quat {
-            var bx = b.x
-            var by = b.y
-            var bz = b.z
-            var bw = b.w
-            val dot = a.x * bx + a.y * by + a.z * bz + a.w * bw
-            if (dot < 0f) {
-                bx = -bx
-                by = -by
-                bz = -bz
-                bw = -bw
-            }
-            return Quat(
-                a.x + (bx - a.x) * t,
-                a.y + (by - a.y) * t,
-                a.z + (bz - a.z) * t,
-                a.w + (bw - a.w) * t
-            ).norm()
-        }
-    }
-}
-
-// ============================================================
 // 3D-геометрия руки
 // ============================================================
 data class Sphere3(val c: V3, val rx: Float, val ry: Float, val rz: Float)
@@ -201,7 +134,6 @@ class Hand3D(val isLeft: Boolean) {
 // 2D-вспомогательные
 // ============================================================
 data class P2(val x: Float, val y: Float)
-data class Proj(val x: Float, val y: Float, val z: Float, val s: Float)
 class DrawItem(val depth: Float, val draw: (Canvas) -> Unit)
 
 private fun cross2(o: P2, a: P2, b: P2): Float =
