@@ -128,7 +128,7 @@ class CameraHandTracker(
         try {
             val state = camera.cameraInfo.exposureState
             val range = state.exposureCompensationRange
-            val step = state.exposureCompensationStep
+            val step = state.exposureCompensationStep.toDouble()
             if (step > 1e-4) {
                 val lo = range.lower.toInt()
                 val hi = range.upper.toInt()
