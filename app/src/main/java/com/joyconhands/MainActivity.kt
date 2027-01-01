@@ -24,7 +24,6 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
@@ -115,8 +114,8 @@ class HandGeo {
 
 class Hand3D(val isLeft: Boolean) {
     val basePos = V3(if (isLeft) -0.85f else 0.85f, 0.02f, 0f)
-    val offset = V3(0f, 0f, 0f) // смещение от акселерометра
-    val quat = Quat.ID            // поворот от гироскопа
+    val offset = V3(0f, 0f, 0f)
+    val quat = Quat.ID
     val curl = FloatArray(4)
     val target = FloatArray(4)
 
@@ -134,17 +133,14 @@ class Hand3D(val isLeft: Boolean) {
         val ts = if (isLeft) 1f else -1f
         val p0 = basePos + offset
 
-        // Ладонь (объёмная)
         geo.palmSpheres.add(Sphere3(p0 + V3(0f, -0.12f, 0f), 0.48f, 0.42f, 0.46f))
         geo.palmSpheres.add(Sphere3(p0 + V3(0f, -0.35f, 0.01f), 0.38f, 0.26f, 0.34f))
         geo.palmSpheres.add(Sphere3(p0 + V3(ts * 0.27f, -0.18f, 0.08f), 0.25f, 0.30f, 0.28f))
 
-        // Манжета
         geo.cuffA = p0 + V3(0f, -0.42f, 0f)
         geo.cuffB = p0 + V3(0f, -0.72f, 0f)
         geo.cuffR = 0.30f
 
-        // 4 пальца: 0=большой, 1=указательный, 2=средний, 3=безымянный
         val baseX = floatArrayOf(ts * 0.42f, ts * 0.28f, ts * 0.10f, ts * -0.10f)
         val baseY = floatArrayOf(-0.16f, 0.20f, 0.23f, 0.21f)
         val baseZ = floatArrayOf(0.06f, 0f, 0f, 0f)
@@ -237,10 +233,9 @@ class HandView(context: Context) : View(context), SensorEventListener {
     private val leftHand = Hand3D(true)
     private val rightHand = Hand3D(false)
 
-    // Состояния кнопок: 0=большой,1=указательный,2=средний,3=безымянный
     private val leftHeld = BooleanArray(4)
     private val rightHeld = BooleanArray(4)
-    private val leftHat = BooleanArray(4) // up, down, left, right
+    private val leftHat = BooleanArray(4)
 
     private var leftDevice: InputDevice? = null
     private var rightDevice: InputDevice? = null
@@ -249,7 +244,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
 
     private var lastDebug = "нажми кнопку Joy-Con"
 
-    // Камера
     private var camPos = V3(0f, 0.02f, 4.5f)
     private var camRight = V3(1f, 0f, 0f)
     private var camUp = V3(0f, 1f, 0f)
@@ -261,7 +255,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
     private var running = false
     private var lastFrameNanos = 0L
 
-    // Цвета (белые мультяшные)
     private val COL_BG = Color.rgb(30, 34, 42)
     private val COL_OUTLINE = Color.BLACK
     private val COL_FILL_TOP = Color.WHITE
@@ -396,9 +389,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         }
     }
 
-    // ------------------------------------------------------------
-    // Устройства и сенсоры
-    // ------------------------------------------------------------
     private fun refreshDevices() {
         var lDev: InputDevice? = null
         var rDev: InputDevice? = null
@@ -418,16 +408,18 @@ class HandView(context: Context) : View(context), SensorEventListener {
         if (lDev != leftDevice) {
             leftDevice = lDev
             leftSensorManager?.let { unregisterSensors(it, leftSensorListener) }
+            // ИСПРАВЛЕНО: используем свойство sensorManager вместо getSensorManager()
             leftSensorManager = if (Build.VERSION.SDK_INT >= 31 && lDev != null) {
-                lDev.getSensorManager()
+                lDev.sensorManager
             } else null
             leftSensorManager?.let { registerSensors(it, leftSensorListener) }
         }
         if (rDev != rightDevice) {
             rightDevice = rDev
             rightSensorManager?.let { unregisterSensors(it, rightSensorListener) }
+            // ИСПРАВЛЕНО: используем свойство sensorManager вместо getSensorManager()
             rightSensorManager = if (Build.VERSION.SDK_INT >= 31 && rDev != null) {
-                rDev.getSensorManager()
+                rDev.sensorManager
             } else null
             rightSensorManager?.let { registerSensors(it, rightSensorListener) }
         }
@@ -461,12 +453,8 @@ class HandView(context: Context) : View(context), SensorEventListener {
     }
 
     override fun onSensorChanged(event: SensorEvent) {}
-
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    // ------------------------------------------------------------
-    // Кнопки
-    // ------------------------------------------------------------
     fun handleKeyEvent(event: KeyEvent): Boolean {
         val action = event.action
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false
@@ -492,7 +480,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         return false
     }
 
-    // Правая рука: X→средний(2), Y→указательный(1), A→безымянный(3), B→большой(0)
     private fun mapRight(kc: Int): Int = when (kc) {
         KeyEvent.KEYCODE_BUTTON_X -> 2
         KeyEvent.KEYCODE_BUTTON_Y -> 1
@@ -501,7 +488,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         else -> -1
     }
 
-    // Левая рука: вверх→средний(2), влево→указательный(1), вправо→безымянный(3), вниз→большой(0)
     private fun mapLeft(kc: Int): Int = when (kc) {
         KeyEvent.KEYCODE_DPAD_UP -> 2
         KeyEvent.KEYCODE_DPAD_LEFT -> 1
@@ -528,16 +514,14 @@ class HandView(context: Context) : View(context), SensorEventListener {
             leftHat[2] = hx < -0.5f
             leftHat[3] = hx > 0.5f
 
-            // Обновляем target левой руки с учётом hat
             val t = BooleanArray(4)
-            t[0] = leftHeld[0] || leftHat[1] // вниз → большой
-            t[1] = leftHeld[1] || leftHat[2] // влево → указательный
-            t[2] = leftHeld[2] || leftHat[0] // вверх → средний
-            t[3] = leftHeld[3] || leftHat[3] // вправо → безымянный
+            t[0] = leftHeld[0] || leftHat[1]
+            t[1] = leftHeld[1] || leftHat[2]
+            t[2] = leftHeld[2] || leftHat[0]
+            t[3] = leftHeld[3] || leftHat[3]
             leftHand.setTargets(t)
             return true
         } else {
-            // Для правой руки стики игнорируем
             val t = BooleanArray(4)
             t[0] = rightHeld[0]
             t[1] = rightHeld[1]
@@ -548,9 +532,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         }
     }
 
-    // ------------------------------------------------------------
-    // Рендер
-    // ------------------------------------------------------------
     private fun project(p: V3): Proj? {
         val dx = p.x - camPos.x
         val dy = p.y - camPos.y
@@ -636,7 +617,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
     private fun collectHandItems(items: ArrayList<DrawItem>, geo: HandGeo) {
         val outlinePx = 4.2f * density
 
-        // Манжета
         val cuffA = project(geo.cuffA)
         val cuffB = project(geo.cuffB)
         if (cuffA != null && cuffB != null) {
@@ -644,7 +624,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
             val depth = (cuffA.z + cuffB.z) * 0.5f + 0.08f
             items.add(DrawItem(depth) { c ->
                 drawCapsule(c, cuffA.x, cuffA.y, cuffB.x, cuffB.y, rPx, outlinePx)
-                // Ободок и отверстие
                 val rimX = cuffB.x
                 val rimY = cuffB.y - rPx * 0.14f
                 val rimRx = rPx * 0.86f
@@ -661,7 +640,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
             })
         }
 
-        // Ладонь
         val hullPts = ArrayList<P2>()
         var avgZ = 0f
         var count = 0
@@ -682,7 +660,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
             items.add(DrawItem(avgZ + 0.03f) { c -> drawHull(c, hull, outlinePx) })
         }
 
-        // Пальцы
         for (seg in geo.fingerSegs) {
             val pa = project(seg.a) ?: continue
             val pb = project(seg.b) ?: continue
@@ -695,15 +672,12 @@ class HandView(context: Context) : View(context), SensorEventListener {
     private fun drawCapsule(canvas: Canvas, x1: Float, y1: Float, x2: Float, y2: Float, r: Float, outlinePx: Float) {
         val w = max(r * 2f, 2f)
 
-        // Тень
         pShadow.strokeWidth = w + outlinePx * 2.6f
         canvas.drawLine(x1 + outlinePx * 0.3f, y1 + outlinePx * 0.3f, x2 + outlinePx * 0.3f, y2 + outlinePx * 0.3f, pShadow)
 
-        // Обводка
         pOutline.strokeWidth = w + outlinePx * 2f
         canvas.drawLine(x1, y1, x2, y2, pOutline)
 
-        // Заливка с градиентом
         pFill.strokeWidth = w
         pFill.shader = LinearGradient(
             x1 - r * 0.5f, y1 - r * 0.5f,
@@ -714,7 +688,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         canvas.drawLine(x1, y1, x2, y2, pFill)
         pFill.shader = null
 
-        // Блик
         if (r > 4f) {
             val dx = x2 - x1
             val dy = y2 - y1
@@ -743,14 +716,12 @@ class HandView(context: Context) : View(context), SensorEventListener {
         }
         path.close()
 
-        // Тень
         canvas.save()
         canvas.translate(outlinePx * 0.3f, outlinePx * 0.3f)
         pShadow.strokeWidth = outlinePx * 2.8f
         canvas.drawPath(path, pShadow)
         canvas.restore()
 
-        // Заливка с градиентом
         val bounds = RectF()
         path.computeBounds(bounds, true)
         pOvalFill.shader = LinearGradient(
@@ -760,7 +731,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         canvas.drawPath(path, pOvalFill)
         pOvalFill.shader = null
 
-        // Обводка
         pOvalOutline.strokeWidth = outlinePx * 1.25f
         canvas.drawPath(path, pOvalOutline)
     }
