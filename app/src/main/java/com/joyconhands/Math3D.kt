@@ -88,6 +88,19 @@ data class Quat(val x: Float, val y: Float, val z: Float, val w: Float) {
 
     fun dot(o: Quat) = x * o.x + y * o.y + z * o.z + w * o.w
 
+    /** Углы Эйлера порядка Y-X-Z: x=pitch, y=yaw, z=roll (радианы). */
+    fun toEulerYXZ(): V3 {
+        val m02 = 2f * (x * z + w * y)
+        val m12 = 2f * (y * z - w * x)
+        val m22 = 1f - 2f * (x * x + y * y)
+        val m10 = 2f * (x * y + w * z)
+        val m11 = 1f - 2f * (x * x + z * z)
+        val pitch = kotlin.math.asin((-m12).coerceIn(-1f, 1f))
+        val yaw = kotlin.math.atan2(m02, m22)
+        val roll = kotlin.math.atan2(m10, m11)
+        return V3(pitch, yaw, roll)
+    }
+
     /** Угол поворота в радианах. */
     fun angle() = 2f * acos(abs(w).coerceIn(-1f, 1f))
 

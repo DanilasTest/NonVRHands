@@ -201,21 +201,19 @@ object MeshFactory {
             val c = if (i % 2 == 0) cuffColor else blend(cuffColor, 0xFF000000.toInt(), 0.12f)
             out.addQuad(ringTop[i], ringTop[j], ringBottom[j], ringBottom[i], c)
         }
-        // Внутренний борт манжеты.
-        val innerR = 0.255f
-        val ringInner = Array(sides) { i ->
-            val a = i * 2f * PI_F / sides
-            w(V3(cos(a) * innerR, cuffBottomY + 0.015f, sin(a) * innerR))
-        }
+        // Заглушка торца манжеты: полностью закрывает срез, чтобы он не выглядел
+        // полой трубой при наклоне кисти в сторону камеры.
+        val capBottom = w(V3(0f, cuffBottomY - 0.004f, 0f))
+        val capColor = blend(cuffColor, 0xFF000000.toInt(), 0.18f)
         for (i in 0 until sides) {
             val j = (i + 1) % sides
-            out.addQuad(ringBottom[i], ringBottom[j], ringInner[j], ringInner[i], blend(cuffColor, 0xFF000000.toInt(), 0.25f))
+            out.addTri(ringBottom[i], ringBottom[j], capBottom, capColor)
         }
-        // Тёмное дно манжеты (создаёт ощущение полости).
-        val cavity = w(V3(0f, cuffBottomY + 0.05f, 0f))
+        // Верхняя заглушка у ладони (скрыта ладонью, но закрывает геометрию).
+        val capTop = w(V3(0f, cuffTopY, 0f))
         for (i in 0 until sides) {
             val j = (i + 1) % sides
-            out.addTri(ringInner[i], ringInner[j], cavity, COL_CUFF_INNER)
+            out.addTri(ringTop[j], ringTop[i], capTop, blend(cuffColor, 0xFF000000.toInt(), 0.30f))
         }
 
         // Пальцы: каждая фаланга — сужающаяся трубка, на конце скругление.

@@ -5,6 +5,9 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -27,7 +30,7 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
     private val scene = SceneController()
     private val inputState = HandInputState()
     private val joyCon = JoyConManager(context.applicationContext, inputState, scene) { hudDirty = true }
-    private val cameraTracker = CameraHandTracker(context.applicationContext, lifecycleOwner) { frame ->
+    private val cameraTracker = CameraHandTracker(context, lifecycleOwner) { frame ->
         scene.onCameraFrame(frame)
         hudDirty = true
     }
@@ -50,6 +53,26 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
     private var hudTimer = 0f
     @Volatile private var hudDirty = true
     private var hudLines: List<Pair<String, Boolean>> = emptyList()
+    private var helpVisible = false
+
+    private class TouchButton(val id: String, val label: String) {
+        val rect = RectF()
+    }
+
+    private val touchButtons = listOf(
+        TouchButton("help", "?"),
+        TouchButton("recenter", "Recenter"),
+        TouchButton("cube", "Сброс куба"),
+        TouchButton("invx", "InvX"),
+        TouchButton("invy", "InvY"),
+        TouchButton("invz", "InvZ")
+    )
+    private var pressedButtonId: String? = null
+    private val pButton = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val pButtonText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textAlign = Paint.Align.CENTER
+    }
 
     init {
         isFocusable = true
@@ -169,7 +192,7 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
                 "R=${if (scene.rightDetected) "да" else "—"} " +
                 "кадров=${cameraTracker.framesProcessed}"
         }
-        val lines = ArrayList<Pair<String, Boolean>>(12)
+        val lines = ArrayList<Pair<String, Boolean>>(16)
         lines.add("L: $lDev   R: $rDev" to true)
         lines.add("Поворот: L=${scene.leftSource().label}  R=${scene.rightSource().label}" to false)
         lines.add(camLine to false)
@@ -177,10 +200,22 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
             "В руках: L=${SceneController.bodyLabel(scene.heldBody(-1))} " +
                 "R=${SceneController.bodyLabel(scene.heldBody(1))}" to false
         )
-        lines.add("ZL/ZR — захват/отпустить · L3/R3 — сброс угла" to false)
-        lines.add("Крест/стик L · Y/X/B/A R — 4 пальца (без мизинца)" to false)
+        lines.add(
+            "Inv X=${if (scene.invertX) "вкл" else "выкл"} " +
+                "Y=${if (scene.invertY) "вкл" else "выкл"} " +
+                "Z=${if (scene.invertZ) "вкл" else "выкл"} · " +
+                "? — справка" to false
+        )
         lines.add("USB: ${joyCon.usbStatusLine()}" to false)
-        for (d in joyCon.debugDeviceLines.take(4)) lines.add(d to false)
+        for (d in joyCon.debugDeviceLines.take(1)) lines.add(d to false)
+        if (helpVisible) {
+            lines.add("— Управление —" to true)
+            lines.add("ZL/ZR — захват/отпустить · L3/R3 — сброс угла" to false)
+            lines.add("L: крест/стик — 4 пальца · R: Y/X/B/A — 4 пальца" to false)
+            lines.add("R или Recenter — нейтраль камеры (x0, y0, s0)" to false)
+            lines.add("Сброс куба — вернуть куб на место; InvX/Y/Z — инверсия осей" to false)
+            lines.add("Камера: X/Y от смещения, Z от масштаба ладони (0–9)" to false)
+        }
         hudLines = lines
     }
 
@@ -195,6 +230,100 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
 
         renderer.draw(canvas, camera, scene.leftHand, scene.rightHand, scene.physics, scene.gloveScale)
         renderer.drawHud(canvas, hudLines, w, h)
+        drawTouchButtons(canvas, w, h)
+    }
+
+    private fun drawTouchButtons(canvas: Canvas, w: Float, h: Float) {
+        val d = density
+        val gap = 6f * d
+        val padX = 10f * d
+        val bh = 32f * d
+        pButtonText.textSize = 12f * d
+        val widths = touchButtons.map { pButtonText.measureText(it.label) + padX * 2f }
+        val total = widths.sum() + gap * (touchButtons.size - 1)
+        var x = ((w - total) * 0.5f).coerceAtLeast(gap)
+        val top = h - bh - 10f * d
+        for ((i, btn) in touchButtons.withIndex()) {
+            val bw = widths[i]
+            btn.rect.set(x, top, x + bw, top + bh)
+            val active = when (btn.id) {
+                "help" -> helpVisible
+                "invx" -> scene.invertX
+                "invy" -> scene.invertY
+                "invz" -> scene.invertZ
+                "recenter" -> pressedButtonId == "recenter"
+                else -> pressedButtonId == btn.id
+            }
+            pButton.color = if (active) 0xFF2F80ED.toInt() else 0xCC17233A.toInt()
+            canvas.drawRoundRect(btn.rect, 10f * d, 10f * d, pButton)
+            val baseline = btn.rect.centerY() - (pButtonText.descent() + pButtonText.ascent()) * 0.5f
+            canvas.drawText(btn.label, btn.rect.centerX(), baseline, pButtonText)
+            x += bw + gap
+        }
+    }
+
+    fun recenter() {
+        scene.recenter()
+        hudDirty = true
+        updateHud()
+    }
+
+    fun resetCube() {
+        scene.resetCube()
+        hudDirty = true
+        updateHud()
+    }
+
+    private fun onTouchButton(id: String) {
+        when (id) {
+            "help" -> helpVisible = !helpVisible
+            "recenter" -> recenter()
+            "cube" -> resetCube()
+            "invx" -> scene.invertX = !scene.invertX
+            "invy" -> scene.invertY = !scene.invertY
+            "invz" -> scene.invertZ = !scene.invertZ
+        }
+        hudDirty = true
+        updateHud()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val hit = touchButtons.firstOrNull { it.rect.contains(event.x, event.y) }
+                if (hit != null) {
+                    pressedButtonId = hit.id
+                    invalidate()
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val id = pressedButtonId
+                pressedButtonId = null
+                if (id != null) {
+                    val hit = touchButtons.firstOrNull { it.id == id }
+                    if (hit != null && hit.rect.contains(event.x, event.y)) {
+                        performClick()
+                        onTouchButton(id)
+                    }
+                    invalidate()
+                    return true
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (pressedButtonId != null) {
+                    pressedButtonId = null
+                    invalidate()
+                    return true
+                }
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
     }
 }
 
@@ -273,6 +402,10 @@ class MainActivity : ComponentActivity() {
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (::handView.isInitialized) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_R) {
+                handView.recenter()
+                return true
+            }
             if (event.keyCode == KeyEvent.KEYCODE_UNKNOWN) {
                 val mapped = scanCodeToButton(event.scanCode)
                 if (mapped != null && handView.handleScanCodeEvent(event, mapped)) return true

@@ -5,7 +5,10 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import android.util.Size
+import android.view.Surface
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -45,6 +48,10 @@ class CameraHandTracker(
         private set
     @Volatile var framesProcessed: Int = 0
         private set
+    @Volatile var qualityRejects: Int = 0
+        private set
+    private var lastTimestampMs = 0L
+    private var lastInferenceMs = 0L
 
     fun start() {
         if (active) return
@@ -57,11 +64,12 @@ class CameraHandTracker(
                 .build()
             val options = HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(baseOptions)
-                .setRunningMode(RunningMode.IMAGE)
+                .setRunningMode(RunningMode.VIDEO)
                 .setNumHands(2)
-                .setMinHandDetectionConfidence(0.5f)
-                .setMinHandPresenceConfidence(0.5f)
-                .setMinTrackingConfidence(0.5f)
+                // Раздельные пороги: первичное обнаружение строже, удержание трекинга мягче.
+                .setMinHandDetectionConfidence(0.55f)
+                .setMinHandPresenceConfidence(0.35f)
+                .setMinTrackingConfidence(0.35f)
                 .build()
             landmarker = HandLandmarker.createFromOptions(context.applicationContext, options)
             Log.i(TAG, "MediaPipe HandLandmarker создан, numHands=2, модель=$MODEL_ASSET")
@@ -82,19 +90,29 @@ class CameraHandTracker(
                 try {
                     val cameraProvider = future.get()
                     provider = cameraProvider
+                    val displayRotation = try {
+                        context.display?.rotation ?: Surface.ROTATION_0
+                    } catch (_: Throwable) {
+                        Surface.ROTATION_0
+                    }
+                    @Suppress("DEPRECATION")
                     val analysis = ImageAnalysis.Builder()
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                        .setTargetResolution(Size(640, 480))
+                        .setTargetRotation(displayRotation)
                         .build()
                     analysis.setAnalyzer(analysisExecutor) { image -> processImage(image) }
                     cameraProvider.unbindAll()
-                    cameraProvider.bindToLifecycle(
+                    val camera = cameraProvider.bindToLifecycle(
                         lifecycleOwner,
                         CameraSelector.DEFAULT_FRONT_CAMERA,
                         analysis
                     )
+                    applySoftExposure(camera)
                     lastError = null
-                    Log.i(TAG, "CameraX фронтальная камера привязана (RGBA_8888, 2 руки)")
+                    Log.i(TAG, "CameraX фронтальная камера привязана: RGBA_8888 640x480, " +
+                        "displayRotation=$displayRotation (sensorOrientation учитывается CameraX), 2 руки")
                 } catch (t: Throwable) {
                     lastError = "CameraX: ${t.javaClass.simpleName}: ${t.message}"
                     Log.e(TAG, "Ошибка привязки фронтальной камеры", t)
@@ -106,22 +124,77 @@ class CameraHandTracker(
         }
     }
 
+    private fun applySoftExposure(camera: androidx.camera.core.Camera) {
+        try {
+            val state = camera.cameraInfo.exposureState
+            val range = state.exposureCompensationRange
+            val step = state.exposureCompensationStep
+            if (step > 1e-4) {
+                val lo = range.lower.toInt()
+                val hi = range.upper.toInt()
+                val desired = kotlin.math.round((-0.5 / step).toFloat()).toInt()
+                val index = desired.coerceIn(lo, hi)
+                camera.cameraControl.setExposureCompensationIndex(index)
+                Log.i(TAG, "Мягкая экспозиция: EV=${"%.2f".format(index * step)}, index=$index [$lo..$hi]")
+            }
+        } catch (t: Throwable) {
+            Log.i(TAG, "Экспозицию настроить не удалось: ${t.message}")
+        }
+    }
+
+    /** Проверка качества кадра по средней яркости (защита от пересвета/темноты). */
+    private fun isExposureUsable(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 8 || h < 8) return false
+        var sum = 0f
+        var count = 0
+        val steps = 6
+        for (iy in 0 until steps) {
+            val y = ((iy + 0.5f) * h / steps).toInt().coerceIn(0, h - 1)
+            for (ix in 0 until steps) {
+                val x = ((ix + 0.5f) * w / steps).toInt().coerceIn(0, w - 1)
+                val c = bitmap.getPixel(x, y)
+                val luma = 0.299f * ((c shr 16) and 0xFF) +
+                    0.587f * ((c shr 8) and 0xFF) +
+                    0.114f * (c and 0xFF)
+                sum += luma
+                count++
+            }
+        }
+        val avg = sum / count.coerceAtLeast(1)
+        return avg in 8f..247f
+    }
+
     private fun processImage(image: ImageProxy) {
         try {
             if (!active) return
             val bitmap = rgbaToBitmap(image) ?: return
-            val timestampSec = if (image.imageInfo.timestamp > 0L) {
-                image.imageInfo.timestamp / 1_000_000_000f
-            } else {
-                System.nanoTime() / 1_000_000_000f
+            val timestampMs = maxOf(SystemClock.uptimeMillis(), lastTimestampMs + 1)
+            lastTimestampMs = timestampMs
+            val timestampSec = timestampMs / 1000f
+
+            if (!isExposureUsable(bitmap)) {
+                qualityRejects++
+                if (!bitmap.isRecycled) bitmap.recycle()
+                return
             }
+            // Когда обе/одна кисть уверенно отслеживаются, полный инференс идёт реже
+            // (MediaPipe VIDEO сам ведёт ROI-трекинг, а рендер плавно экстраполирует).
+            if (handsDetected > 0 && lastInferenceMs > 0L &&
+                timestampMs - lastInferenceMs < TRACKED_INFERENCE_INTERVAL_MS
+            ) {
+                if (!bitmap.isRecycled) bitmap.recycle()
+                return
+            }
+            lastInferenceMs = timestampMs
             val mpImage = BitmapImageBuilder(bitmap).build()
             val lm = landmarker
             if (lm == null) {
                 if (!bitmap.isRecycled) bitmap.recycle()
                 return
             }
-            val result = synchronized(lock) { lm.detect(mpImage) }
+            val result = synchronized(lock) { lm.detectForVideo(mpImage, timestampMs) }
             if (!bitmap.isRecycled) bitmap.recycle()
 
             val hands = result.landmarks().map { hand ->
@@ -197,5 +270,6 @@ class CameraHandTracker(
     companion object {
         private const val TAG = "CameraHandTracker"
         private const val MODEL_ASSET = "hand_landmarker.task"
+        private const val TRACKED_INFERENCE_INTERVAL_MS = 50L
     }
 }

@@ -31,8 +31,25 @@ class Hand3D(val isLeft: Boolean) {
     /** Смещение от акселерометра (наклон/перемещение в пространстве). */
     var offset = V3.ZERO
 
-    /** Ориентация от гироскопа (мировые оси). */
+    /** Ориентация кисти (мировые оси). */
     var quat = Quat.ID
+
+    /**
+     * Установить ориентацию с ограничением углов запястья (pitch/yaw/roll),
+     * чтобы манжета не выворачивалась срезом в камеру.
+     */
+    fun setOrientationClamped(
+        q: Quat,
+        maxPitch: Float = 0.85f,
+        maxYaw: Float = 1.0f,
+        maxRoll: Float = 0.85f
+    ) {
+        val e = q.toEulerYXZ()
+        val pitch = e.x.coerceIn(-maxPitch, maxPitch)
+        val yaw = e.y.coerceIn(-maxYaw, maxYaw)
+        val roll = e.z.coerceIn(-maxRoll, maxRoll)
+        quat = Quat.fromEuler(yaw, pitch, roll)
+    }
 
     /** Сглаженные и целевые сгибы 4 пальцев: 0=большой, 1=указательный, 2=средний, 3=безымянный. */
     val curl = FloatArray(FINGER_COUNT)

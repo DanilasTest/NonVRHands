@@ -8,6 +8,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.PI
+import kotlin.math.abs
 
 class HybridControlTest {
 
@@ -24,6 +25,19 @@ class HybridControlTest {
         pts[9] = Landmark3(middleX, middleY, 0f)
         pts[17] = Landmark3(pinkyX, pinkyY, 0f)
         return pts
+    }
+
+    /** Кадр кисти с заданной зеркальной X-координатой, Y и масштабом ладони. */
+    private fun handAt(mirroredX: Float, y: Float, scale: Float = 1f): List<Landmark3> {
+        val rawCenter = 1f - mirroredX
+        val dx = 0.04f * scale
+        val dy = 0.04f * scale
+        return handPoints(
+            rawCenter - dx, y + dy,
+            rawCenter - dx * 1.2f, y - dy * 0.6f,
+            rawCenter + dx, y - dy,
+            rawCenter + dx * 1.3f, y - dy * 0.2f
+        )
     }
 
     private fun putInt16(buf: ByteArray, off: Int, v: Int) {
@@ -45,6 +59,7 @@ class HybridControlTest {
         assertEquals((0.8f + 0.6f) * 0.5f, pose.y, 1e-4f)
         // span 0-9 = hypot(0.1, 0.2) > SPAN_NEAR -> максимум глубины.
         assertEquals(1f, pose.z, 1e-3f)
+        assertTrue(pose.span > 0.2f)
         assertEquals(1f, pose.quat.let { it.x * it.x + it.y * it.y + it.z * it.z + it.w * it.w }, 1e-3f)
 
         // Близкая рука: маленький span -> глубина 0.
@@ -85,6 +100,60 @@ class HybridControlTest {
     }
 
     @Test
+    fun trackerKeepsIdentityAcrossCrossingWithHysteresis() {
+        val tracker = HandTrackerState()
+        var t = 0.033f
+        tracker.update(listOf(handAt(0.30f, 0.5f), handAt(0.70f, 0.5f)), t)
+        // Ведём левую руку вправо, правую влево; порядок детекций намеренно меняем.
+        for (i in 1..14) {
+            t += 0.033f
+            val p = i / 14f
+            val lx = 0.30f + 0.40f * p
+            val rx = 0.70f - 0.40f * p
+            val frame = tracker.update(listOf(handAt(rx, 0.5f), handAt(lx, 0.5f)), t)
+            if (i == 14) {
+                assertTrue(frame.left.detected && frame.right.detected)
+                assertTrue("left should be rightmost after crossing: ${frame.left.x}", frame.left.x > 0.6f)
+                assertTrue("right should be leftmost after crossing: ${frame.right.x}", frame.right.x < 0.4f)
+            }
+        }
+    }
+
+    @Test
+    fun trackerHoldsBriefLossByInertiaAndRejectsOutliers() {
+        val tracker = HandTrackerState()
+        var t = 0.033f
+        tracker.update(listOf(handAt(0.30f, 0.5f)), t)
+        t += 0.033f
+        val moving = tracker.update(listOf(handAt(0.34f, 0.5f)), t)
+        val movingX = moving.left.x
+        // Кратковременная потеря (6 кадров ≈ 200 мс): рука удерживается по инерции.
+        var held = moving
+        repeat(6) {
+            t += 0.033f
+            held = tracker.update(emptyList(), t)
+        }
+        assertTrue("hand should stay detected within 300 ms", held.left.detected)
+        assertTrue("inertia should continue motion", held.left.x >= movingX - 1e-4f)
+        // После таймаута удержания рука скрывается.
+        repeat(6) {
+            t += 0.033f
+            held = tracker.update(emptyList(), t)
+        }
+        assertFalse(held.left.detected)
+
+        // Выброс больше допустимой скорости за кадр игнорируется.
+        val tr2 = HandTrackerState()
+        var tt = 0.033f
+        tr2.update(listOf(handAt(0.30f, 0.5f)), tt)
+        tt += 0.033f
+        tr2.update(listOf(handAt(0.31f, 0.5f)), tt)
+        tt += 0.033f
+        val out = tr2.update(listOf(handAt(0.95f, 0.5f)), tt)
+        assertTrue(abs(out.left.x - 0.31f) < 0.12f)
+    }
+
+    @Test
     fun oneEuroFilterSmoothsAndResets() {
         val f = OneEuroFilter()
         assertEquals(0f, f.update(0f, 1f / 30f), 1e-5f)
@@ -93,6 +162,65 @@ class HybridControlTest {
         assertTrue("filtered=$v", v > 0.5f && v <= 1.0001f)
         f.reset()
         assertEquals(5f, f.update(5f, 1f / 30f), 1e-4f)
+    }
+
+    // ------------------------------------------------------------
+    // Калибровка, оси, мёртвая зона и инверсия
+    // ------------------------------------------------------------
+    private fun pose(x: Float, y: Float, span: Float, quat: Quat = Quat.ID) =
+        PalmPose(x, y, 0.5f, quat, true, span)
+
+    @Test
+    fun cameraAxesUseCalibratedOffsetScaleDepthAndDeadZone() {
+        val scene = SceneController()
+        val input = HandInputState()
+        val neutral = pose(0.5f, 0.5f, 0.12f)
+        val neutralRight = pose(0.8f, 0.5f, 0.12f)
+        scene.onCameraFrame(HandTrackFrame(neutral, neutralRight))
+        repeat(30) { scene.update(1f / 60f, input) }
+        assertEquals(-0.95f, scene.leftWorldPos.x, 0.01f)
+        assertEquals(0.75f, scene.leftWorldPos.y, 0.01f)
+        assertEquals(0f, scene.leftWorldPos.z, 0.01f)
+
+        // Смещение X вправо, Y вниз по экрану => -Y в мире, масштаб +25% => Z.
+        val moved = pose(0.55f, 0.55f, 0.15f)
+        scene.onCameraFrame(HandTrackFrame(moved, neutralRight))
+        repeat(150) { scene.update(1f / 60f, input) }
+        assertEquals(-0.95f + (0.05f - 0.012f) * 4f, scene.leftWorldPos.x, 0.03f)
+        assertEquals(0.75f - (0.05f - 0.012f) * 3.2f, scene.leftWorldPos.y, 0.03f)
+        assertEquals((0.15f / 0.12f - 1f - 0.025f) * 1.8f, scene.leftWorldPos.z, 0.03f)
+
+        // Мёртвая зона: малые отклонения не двигают руку.
+        val scene2 = SceneController()
+        scene2.onCameraFrame(HandTrackFrame(neutral, neutralRight))
+        repeat(30) { scene2.update(1f / 60f, input) }
+        scene2.onCameraFrame(HandTrackFrame(pose(0.508f, 0.508f, 0.121f), neutralRight))
+        repeat(120) { scene2.update(1f / 60f, input) }
+        assertEquals(-0.95f, scene2.leftWorldPos.x, 0.01f)
+        assertEquals(0.75f, scene2.leftWorldPos.y, 0.01f)
+        assertEquals(0f, scene2.leftWorldPos.z, 0.01f)
+
+        // Инверсия осей.
+        val scene3 = SceneController()
+        scene3.invertX = true
+        scene3.invertY = true
+        scene3.invertZ = true
+        scene3.onCameraFrame(HandTrackFrame(neutral, neutralRight))
+        repeat(30) { scene3.update(1f / 60f, input) }
+        scene3.onCameraFrame(HandTrackFrame(moved, neutralRight))
+        repeat(150) { scene3.update(1f / 60f, input) }
+        assertEquals(-0.95f - (0.05f - 0.012f) * 4f, scene3.leftWorldPos.x, 0.03f)
+        assertEquals(0.75f + (0.05f - 0.012f) * 3.2f, scene3.leftWorldPos.y, 0.03f)
+        assertEquals(-(0.15f / 0.12f - 1f - 0.025f) * 1.8f, scene3.leftWorldPos.z, 0.03f)
+
+        // Recenter запоминает новую нейтраль.
+        scene.recenter()
+        repeat(5) { scene.update(1f / 60f, input) }
+        assertEquals(-0.95f, scene.leftWorldPos.x, 0.02f)
+        assertEquals(0.75f, scene.leftWorldPos.y, 0.02f)
+        scene.onCameraFrame(HandTrackFrame(pose(0.60f, 0.55f, 0.15f), neutralRight))
+        repeat(150) { scene.update(1f / 60f, input) }
+        assertEquals(-0.95f + (0.05f - 0.012f) * 4f, scene.leftWorldPos.x, 0.03f)
     }
 
     // ------------------------------------------------------------
@@ -125,7 +253,7 @@ class HybridControlTest {
         chain.setUsbConnected(false)
         assertEquals(RotationSource.PALM_FALLBACK, chain.activeSource())
         chain.setPalm(Quat.fromAxisAngle(V3.UP, 0.4f))
-        assertEquals(0f, chain.currentDelta().angle(), 0.02f) // первый setPalm задаёт опорную ориентацию
+        assertEquals(0f, chain.currentDelta().angle(), 0.02f)
         chain.setPalm(Quat.fromAxisAngle(V3.UP, 0.9f))
         assertEquals(0.5f, chain.currentDelta().angle(), 0.05f)
         chain.updateManual(0.1f, 1f, 0f, 0f, 0f)
@@ -189,13 +317,11 @@ class HybridControlTest {
         val ball = scene.physics.bodies[0]
         assertTrue(ball.shape is Shape.Sphere)
 
-        // Левая рука над шаром (-0.72, 0.9, 0), правая далеко.
-        val leftPose = PalmPose(1f / 3f, 0.5f, 0.552f, Quat.ID, true)
-        val rightPose = PalmPose(0.8f, 0.5f, 0.5f, Quat.ID, true)
-        scene.onCameraFrame(HandTrackFrame(leftPose, rightPose))
+        val neutralLeft = pose(0.5f, 0.5f, 0.12f)
+        val neutralRight = pose(0.8f, 0.5f, 0.12f)
+        scene.onCameraFrame(HandTrackFrame(neutralLeft, neutralRight))
         val input = HandInputState()
         val dt = 1f / 60f
-
         scene.update(dt, input)
         assertEquals(0, ball.heldBy)
 
@@ -204,11 +330,12 @@ class HybridControlTest {
         assertEquals(-1, ball.heldBy)
         assertSame(ball, scene.heldBody(-1))
 
-        // Ведём руку камерой вверх/вправо — предмет следует за курсором руки.
-        val moved = PalmPose(0.42f, 0.55f, 0.8f, Quat.ID, true)
-        scene.onCameraFrame(HandTrackFrame(moved, rightPose))
-        repeat(30) { scene.update(dt, input) }
+        // Ведём руку камерой: сдвиг X и масштаб ладони (глубина).
+        val moved = pose(0.65f, 0.40f, 0.15f)
+        scene.onCameraFrame(HandTrackFrame(moved, neutralRight))
+        repeat(120) { scene.update(dt, input) }
         val cursor = scene.leftWorldPos
+        assertTrue("cursor=${cursor}", cursor.y > 0.95f && cursor.z > 0.25f)
         assertTrue("dist=${(ball.pos - cursor).len()}", (ball.pos - cursor).len() < 0.35f)
         assertTrue("held y=${ball.pos.y}", ball.pos.y > 1.0f)
 
@@ -222,7 +349,7 @@ class HybridControlTest {
             scene.onBluetoothGyro(-1, t, 0f, 2f, 0f)
             // Ладонь специально крутим камерой — при активном BT IMU это не должно влиять.
             scene.onCameraFrame(
-                HandTrackFrame(moved.copy(quat = Quat.fromAxisAngle(V3.RIGHT, 0.5f)), rightPose)
+                HandTrackFrame(moved.copy(quat = Quat.fromAxisAngle(V3.RIGHT, 0.5f)), neutralRight)
             )
             scene.update(dt, input)
         }
@@ -245,19 +372,53 @@ class HybridControlTest {
         val postResetAngle = ball.quat.conj().mul(afterReset).angle()
         assertTrue("rotation after reset=$postResetAngle", postResetAngle > 0.1f)
 
-        // Отпускаем ZL — предмет падает обратно на платформу.
+        // Отпускаем ZL и уводим руку — предмет падает на пол.
         input.press(-1, InputButton.ZL, false)
-        scene.onCameraFrame(
-            HandTrackFrame(
-                PalmPose(0.05f, 0.1f, 0.1f, Quat.ID, true),
-                rightPose
-            )
-        )
+        scene.onCameraFrame(HandTrackFrame(pose(0.05f, 0.95f, 0.12f), neutralRight))
         val releaseY = ball.pos.y
-        repeat(120) { scene.update(dt, input) }
+        repeat(150) { scene.update(dt, input) }
         assertEquals(0, ball.heldBy)
         assertTrue("ball should drop: y=${ball.pos.y} from $releaseY", ball.pos.y < releaseY - 0.15f)
         assertTrue(ball.pos.y.isFinite() && ball.quat.w.isFinite())
+    }
+
+    @Test
+    fun grabbedCubeStaysOutsideHandResetsAndFallsToFloor() {
+        val scene = SceneController()
+        scene.physics.resetDemo()
+        val input = HandInputState()
+        val dt = 1f / 60f
+        val neutralRight = pose(0.8f, 0.5f, 0.12f)
+        scene.onCameraFrame(HandTrackFrame(pose(0.5f, 0.5f, 0.12f), neutralRight))
+        repeat(20) { scene.update(dt, input) }
+        val cube = scene.physics.bodies[1]
+        assertTrue(cube.shape is Shape.Box)
+
+        // Ведём правую руку к кубу (0, 1.15, 0) с зажатым ZR: магнитный захват
+        // сработает при входе в радиус, а ладонь не растолкает куб заранее.
+        val nearCube = pose(0.5505f, 0.363f, 0.12f)
+        input.press(1, InputButton.ZR, true)
+        scene.onCameraFrame(HandTrackFrame(pose(0.5f, 0.5f, 0.12f), nearCube))
+        repeat(150) { scene.update(dt, input) }
+        assertEquals(1, cube.heldBy)
+        val dist = (cube.pos - scene.rightWorldPos).len()
+        assertTrue("palm must stay outside cube face: dist=$dist", dist >= 0.28f)
+
+        // Сброс куба освобождает его и возвращает в исходную точку.
+        cube.pos = V3(0.4f, 1.2f, 0.2f)
+        val reset = scene.resetCube()
+        assertSame(cube, reset)
+        assertEquals(0, cube.heldBy)
+       assertEquals(0f, cube.pos.x, 1e-4f)
+        assertEquals(1.15f, cube.pos.y, 1e-4f)
+        assertNull(scene.heldBody(1))
+
+        // Уводим руки и даём кубу упасть на пол сетки (y = 0).
+        scene.onCameraFrame(HandTrackFrame(pose(0.5f, 0.5f, 0.12f), neutralRight))
+        repeat(240) { scene.update(dt, input) }
+        assertTrue("cube floor y=${cube.pos.y}", cube.pos.y < 0.4f)
+        val minY = cube.worldVertices().minOf { it.y }
+        assertTrue("cube minY=$minY", abs(minY) < 0.08f)
     }
 
     @Test

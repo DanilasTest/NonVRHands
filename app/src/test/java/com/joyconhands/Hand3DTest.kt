@@ -77,6 +77,16 @@ class Hand3DTest {
     }
 
     @Test
+    fun wristRotationIsClamped() {
+        val hand = Hand3D(false)
+        hand.setOrientationClamped(Quat.fromEuler(3f, 2f, 2f))
+        val e = hand.quat.toEulerYXZ()
+        assertTrue(abs(e.x) <= 0.851f)
+        assertTrue(abs(e.y) <= 1.001f)
+        assertTrue(abs(e.z) <= 0.851f)
+    }
+
+    @Test
     fun collisionCapsulesCoverPalmAndFourFingers() {
         val hand = Hand3D(false)
         val caps = hand.collisionCapsules(1f, V3(1f, 0f, 0f))

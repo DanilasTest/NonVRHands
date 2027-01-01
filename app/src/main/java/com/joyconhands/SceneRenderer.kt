@@ -87,7 +87,7 @@ class SceneRenderer(private val density: Float) {
         // Платформа рисуется первой (она ниже всех объектов).
         for (f in platformFaces) drawFace(canvas, camera, f, outline = 1.6f * density)
         drawGrid(canvas, camera)
-        drawBlobShadows(canvas, camera, world)
+        drawBlobShadows(canvas, camera, world, leftHand, rightHand, gloveScale)
 
         // Перестраиваем динамические меши.
         gloveLeftMesh.clear()
@@ -168,20 +168,42 @@ class SceneRenderer(private val density: Float) {
         canvas.drawLine(pa.x, pa.y, pb.x, pb.y, pGrid)
     }
 
-    private fun drawBlobShadows(canvas: Canvas, camera: Camera, world: PhysicsWorld) {
+    private fun drawBlobShadows(
+        canvas: Canvas,
+        camera: Camera,
+        world: PhysicsWorld,
+        leftHand: Hand3D,
+        rightHand: Hand3D,
+        gloveScale: Float
+    ) {
         for (b in world.bodies) {
             val height = b.pos.y
             if (height < -0.5f) continue
             val r = b.boundRadius * (1.25f + (height * 0.12f).coerceIn(0f, 0.5f))
-            val c = camera.project(V3(b.pos.x, 0.006f, b.pos.z)) ?: continue
-            val ex = camera.project(V3(b.pos.x + r, 0.006f, b.pos.z)) ?: continue
-            val ez = camera.project(V3(b.pos.x, 0.006f, b.pos.z + r)) ?: continue
-            val rx = kotlin.math.abs(ex.x - c.x).coerceAtLeast(1f)
-            val ry = kotlin.math.abs(ez.y - c.y).coerceAtLeast(1f)
-            val alpha = (150f / (1f + height * 0.9f)).toInt().coerceIn(25, 150)
-            pShadow.color = (alpha shl 24) or 0x000000
-            canvas.drawOval(c.x - rx, c.y - ry, c.x + rx, c.y + ry, pShadow)
+            drawContactShadow(canvas, camera, b.pos.x, b.pos.z, r, height)
         }
+        drawContactShadow(canvas, camera, leftHand.worldPos.x, leftHand.worldPos.z, 0.34f * gloveScale, leftHand.worldPos.y)
+        drawContactShadow(canvas, camera, rightHand.worldPos.x, rightHand.worldPos.z, 0.34f * gloveScale, rightHand.worldPos.y)
+    }
+
+    /** Контактная тень на плоскости сетки (y = 0). */
+    private fun drawContactShadow(
+        canvas: Canvas,
+        camera: Camera,
+        x: Float,
+        z: Float,
+        radius: Float,
+        height: Float
+    ) {
+        val c = camera.project(V3(x, 0.006f, z)) ?: return
+        val ex = camera.project(V3(x + radius, 0.006f, z)) ?: return
+        val ez = camera.project(V3(x, 0.006f, z + radius)) ?: return
+        val rx = kotlin.math.abs(ex.x - c.x).coerceAtLeast(1f)
+        val ry = kotlin.math.abs(ez.y - c.y).coerceAtLeast(1f)
+        val h = height.coerceAtLeast(0f)
+        val alpha = (150f / (1f + h * 0.9f)).toInt().coerceIn(25, 150)
+        pShadow.color = (alpha shl 24) or 0x000000
+        canvas.drawOval(c.x - rx, c.y - ry, c.x + rx, c.y + ry, pShadow)
     }
 
     private fun drawFace(canvas: Canvas, camera: Camera, face: Face3, outline: Float) {
