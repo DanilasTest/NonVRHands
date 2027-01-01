@@ -70,6 +70,9 @@ class RigidBody(
     var onGround = false
     var resting = false
 
+    /** 0 = свободное тело, -1 = удерживает левая рука, +1 = правая. */
+    var heldBy: Int = 0
+
     val boundRadius: Float get() = shape.boundingRadius
 
     fun worldVertices(): List<V3> =
@@ -161,10 +164,10 @@ class PhysicsWorld {
         val h = (dt / substeps).coerceIn(0.0005f, 0.01f)
         repeat(substeps) {
             for (b in bodies) {
-                b.integrate(h, gravity)
+                if (b.heldBy == 0) b.integrate(h, gravity)
             }
             for (b in bodies) {
-                collideBodyWithPlanes(b, h)
+                if (b.heldBy == 0) collideBodyWithPlanes(b, h)
             }
             collideBodiesWithHands(handCapsules)
             collideBodyPairs()
@@ -248,7 +251,7 @@ class PhysicsWorld {
     private fun collideBodiesWithHands(capsules: List<HandCapsule>) {
         if (capsules.isEmpty()) return
         for (body in bodies) {
-            if (body.invMass == 0f) continue
+            if (body.invMass == 0f || body.heldBy != 0) continue
             val br = body.boundRadius
             for (cap in capsules) {
                 val closest = cap.closestPoint(body.pos)
@@ -294,6 +297,7 @@ class PhysicsWorld {
             for (j in i + 1 until bodies.size) {
                 val b = bodies[j]
                 if (a.invMass == 0f && b.invMass == 0f) continue
+                if (a.heldBy != 0 || b.heldBy != 0) continue
                 val delta = b.pos - a.pos
                 val dist = delta.len()
                 val minDist = a.boundRadius + b.boundRadius
@@ -320,7 +324,7 @@ class PhysicsWorld {
 
     private fun updateSleeping() {
         for (b in bodies) {
-            if (b.invMass == 0f) continue
+            if (b.invMass == 0f || b.heldBy != 0) continue
             val slow = b.vel.lenSq() < 0.0025f && b.angVel.lenSq() < 0.05f
             if (b.onGround && slow) {
                 // Гасим микродрожание на полу.

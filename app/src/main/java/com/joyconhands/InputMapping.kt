@@ -1,17 +1,34 @@
 package com.joyconhands
 
+import kotlin.math.abs
 import kotlin.math.atan2
-import kotlin.math.cos
 import kotlin.math.exp
-import kotlin.math.sin
 
 // ============================================================
-// Чистая логика управления и сенсоров (без Android-зависимостей)
+// Чистая логика ввода Joy-Con (без Android-зависимостей)
 // ============================================================
-enum class InputButton { A, B, X, Y, DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, L1, R1, ZL, ZR, L3, R3 }
+enum class InputButton {
+    A, B, X, Y,
+    DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT,
+    L1, R1, ZL, ZR, L3, R3
+}
+
+/**
+ * Обход отсутствия BTN_DPAD_* в Generic.kl для hid-nintendo:
+ * при KEYCODE_UNKNOWN драйвер отдаёт Linux scanCode 544..547.
+ */
+fun scanCodeToButton(scanCode: Int): InputButton? = when (scanCode) {
+    544 -> InputButton.DPAD_UP
+    545 -> InputButton.DPAD_DOWN
+    546 -> InputButton.DPAD_LEFT
+    547 -> InputButton.DPAD_RIGHT
+    else -> null
+}
 
 /** Состояние кнопок и осей каждой Joy-Con (side: -1 = левая, +1 = правая). */
 class HandInputState {
+    private val pressedButtons = Array(2) { BooleanArray(InputButton.values().size) }
+    // Итоговые сгибы 4 пальцев, вычисляются из pressedButtons.
     private val pressed = Array(2) { BooleanArray(FINGER_COUNT) }
     private val hatX = FloatArray(2)
     private val hatY = FloatArray(2)
@@ -21,8 +38,18 @@ class HandInputState {
     private fun idx(side: Int) = if (side < 0) 0 else 1
 
     fun press(side: Int, button: InputButton, down: Boolean) {
-        val finger = fingerFor(button)
-        if (finger >= 0) pressed[idx(side)][finger] = down
+        pressedButtons[idx(side)][button.ordinal] = down
+        rebuildFingers(idx(side))
+    }
+
+    private fun rebuildFingers(i: Int) {
+        for (f in 0 until FINGER_COUNT) pressed[i][f] = false
+        for (b in InputButton.values()) {
+            if (pressedButtons[i][b.ordinal]) {
+                val finger = fingerFor(b)
+                if (finger >= 0) pressed[i][finger] = true
+            }
+        }
     }
 
     /**
@@ -39,6 +66,17 @@ class HandInputState {
         InputButton.L3, InputButton.R3 -> FINGER_THUMB
     }
 
+    fun isButtonPressed(side: Int, button: InputButton): Boolean =
+        pressedButtons[idx(side)][button.ordinal]
+
+    /** Курок захвата предмета: ZL для левой руки, ZR для правой. */
+    fun triggerHeld(side: Int): Boolean =
+        isButtonPressed(side, if (side < 0) InputButton.ZL else InputButton.ZR)
+
+    /** Кнопка сброса центрального угла вращения: L3 / R3. */
+    fun resetHeld(side: Int): Boolean =
+        isButtonPressed(side, if (side < 0) InputButton.L3 else InputButton.R3)
+
     fun updateAxes(side: Int, hx: Float, hy: Float, sx: Float, sy: Float) {
         val i = idx(side)
         hatX[i] = hx
@@ -47,9 +85,23 @@ class HandInputState {
         stickY[i] = sy
     }
 
+    fun stickX(side: Int): Float = stickX[idx(side)]
+    fun stickY(side: Int): Float = stickY[idx(side)]
+    fun hatX(side: Int): Float = hatX[idx(side)]
+    fun hatY(side: Int): Float = hatY[idx(side)]
+
+    /** Сброс ввода одной стороны (например, при отключении Joy-Con/USB). */
+    fun releaseSide(side: Int) {
+        val i = idx(side)
+        for (f in 0 until FINGER_COUNT) pressed[i][f] = false
+        for (b in pressedButtons[i].indices) pressedButtons[i][b] = false
+        hatX[i] = 0f; hatY[i] = 0f; stickX[i] = 0f; stickY[i] = 0f
+    }
+
     fun reset() {
         for (i in 0..1) {
             for (f in 0 until FINGER_COUNT) pressed[i][f] = false
+            for (b in pressedButtons[i].indices) pressedButtons[i][b] = false
             hatX[i] = 0f; hatY[i] = 0f; stickX[i] = 0f; stickY[i] = 0f
         }
     }
@@ -57,12 +109,13 @@ class HandInputState {
     /** Итоговый набор согнутых пальцев: кнопки + (опционально) направление стика/крестовины. */
     fun computeTargets(side: Int, useAxes: Boolean, out: BooleanArray) {
         val i = idx(side)
-        for (f in 0 until FINGER_COUNT) out[f] = pressed[i][f]
+        rebuildFingers(i)
+        for (f in 0 until FINGER_COUNT) out[f] = if (f < out.size) pressed[i][f] else false
         if (!useAxes) return
         // Если активна крестовина/hat — используем только её (никакого дрейфа стика).
-        val hatActive = kotlin.math.abs(hatX[i]) > 0.5f || kotlin.math.abs(hatY[i]) > 0.5f
-        val ax = if (hatActive) hatX[i] else if (kotlin.math.abs(stickX[i]) > 0.5f) stickX[i] else 0f
-        val ay = if (hatActive) hatY[i] else if (kotlin.math.abs(stickY[i]) > 0.5f) stickY[i] else 0f
+        val hatActive = abs(hatX[i]) > 0.5f || abs(hatY[i]) > 0.5f
+        val ax = if (hatActive) hatX[i] else if (abs(stickX[i]) > 0.5f) stickX[i] else 0f
+        val ay = if (hatActive) hatY[i] else if (abs(stickY[i]) > 0.5f) stickY[i] else 0f
         if (ax < 0f) out[FINGER_INDEX] = true
         if (ax > 0f) out[FINGER_RING] = true
         if (ay < 0f) out[FINGER_MIDDLE] = true
@@ -70,91 +123,7 @@ class HandInputState {
     }
 }
 
-/**
- * Сенсорный фильтр Joy-Con:
- * - гироскоп интегрируется по реальным меткам времени (рад/с, локальные оси);
- * - акселерометр мягко корректирует дрейф (комплементарный фильтр);
- * - позиция рук в пространстве следует за ориентацией контроллера.
- */
-class SensorFusion {
-    var quat = Quat.ID
-    var offset = V3.ZERO
-
-    private var hasGyro = false
-    private var lastGyroTs = 0L
-    private var lastAccelTs = 0L
-    private var localUp = V3(0f, 1f, 0f)
-    private var hasAccel = false
-
-    var complementGain = 1.2f
-    var accelLowPass = 6f
-    var offsetRange = 0.55f
-    var gyroDeadzone = 0.015f
-
-    fun updateGyro(timestampNanos: Long, wx: Float, wy: Float, wz: Float) {
-        if (hasGyro && timestampNanos > lastGyroTs) {
-            val dt = ((timestampNanos - lastGyroTs) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.05f)
-            if (dt > 0f) {
-                val w = V3(wx, wy, wz)
-                if (w.len() >= gyroDeadzone) {
-                    quat = quat.integrateLocal(w, dt)
-                }
-            }
-        }
-        lastGyroTs = timestampNanos
-        hasGyro = true
-    }
-
-    fun updateAccel(timestampNanos: Long, ax: Float, ay: Float, az: Float) {
-        val len = V3(ax, ay, az).len()
-        if (len < 0.2f) return
-        val measuredUp = V3(ax, ay, az) * (1f / len)
-        if (!hasAccel) {
-            localUp = measuredUp
-            hasAccel = true
-            lastAccelTs = timestampNanos
-            return
-        }
-        var dt = 0.016f
-        if (lastAccelTs != 0L && timestampNanos > lastAccelTs) {
-            dt = ((timestampNanos - lastAccelTs) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.05f)
-        }
-        lastAccelTs = timestampNanos
-        val alpha = (1f - exp(-accelLowPass * dt)).coerceIn(0.01f, 0.9f)
-        localUp = V3.lerp(localUp, measuredUp, alpha).normOr(V3.UP)
-
-        // Комплементарная коррекция: worldUp = quat * localUp должен смотреть в V3.UP.
-        val worldUp = quat.rotate(localUp)
-        val axis = worldUp.cross(V3.UP)
-        val sinAngle = axis.len()
-        if (sinAngle > 1e-4f) {
-            val angle = kotlin.math.asin(sinAngle.coerceIn(-1f, 1f))
-            val gain = (1f - exp(-complementGain * dt)).coerceIn(0f, 0.2f)
-            val correction = Quat.fromAxisAngle(axis * (1f / sinAngle), angle * gain)
-            quat = correction.mul(quat)
-        }
-    }
-
-    /** Плавно двигает руку в пространстве вслед за наклоном/поворотом контроллера. */
-    fun updateOffset(dt: Float) {
-        val fwd = quat.rotate(V3(0f, 0f, 1f))
-        val target = V3(-fwd.x * offsetRange, -fwd.y * offsetRange, -fwd.z * offsetRange * 0.35f)
-        val k = (1f - exp(-8f * dt)).coerceIn(0f, 0.5f)
-        offset = V3.lerp(offset, target, k).clampLen(offsetRange)
-    }
-
-    fun reset() {
-        quat = Quat.ID
-        offset = V3.ZERO
-        hasGyro = false
-        lastGyroTs = 0L
-        lastAccelTs = 0L
-        localUp = V3(0f, 1f, 0f)
-        hasAccel = false
-    }
-}
-
-/** Камера следит за центром двух рук и поворачивается за их средним направлением. */
+/** Камера плавно следует за центром двух рук и их средним направлением. */
 class CameraRig {
     var target = V3(0f, 0.35f, 0f)
     var yaw = 0f

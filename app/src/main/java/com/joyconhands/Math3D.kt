@@ -108,6 +108,31 @@ data class Quat(val x: Float, val y: Float, val z: Float, val w: Float) {
             return qy.mul(qx).mul(qz)
         }
 
+        /** Кватернион из ортонормированного базиса (столбцы xAxis, yAxis, zAxis). */
+        fun fromBasis(xAxis: V3, yAxis: V3, zAxis: V3): Quat {
+            val x = xAxis.normOr(V3.RIGHT)
+            val y = yAxis.normOr(V3.UP)
+            val z = zAxis.normOr(V3.FWD)
+            val m00 = x.x; val m01 = y.x; val m02 = z.x
+            val m10 = x.y; val m11 = y.y; val m12 = z.y
+            val m20 = x.z; val m21 = y.z; val m22 = z.z
+            val tr = m00 + m11 + m22
+            val q = if (tr > 0f) {
+                val s = kotlin.math.sqrt(tr + 1f) * 2f
+                Quat((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f * s)
+            } else if (m00 > m11 && m00 > m22) {
+                val s = kotlin.math.sqrt(1f + m00 - m11 - m22) * 2f
+                Quat(0.25f * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+            } else if (m11 > m22) {
+                val s = kotlin.math.sqrt(1f + m11 - m00 - m22) * 2f
+                Quat((m01 + m10) / s, 0.25f * s, (m12 + m21) / s, (m02 - m20) / s)
+            } else {
+                val s = kotlin.math.sqrt(1f + m22 - m00 - m11) * 2f
+                Quat((m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s)
+            }
+            return q.norm()
+        }
+
         fun nlerp(a: Quat, b: Quat, t: Float): Quat {
             var bx = b.x
             var by = b.y

@@ -2,12 +2,13 @@ package com.joyconhands
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.PI
 import kotlin.math.abs
 
-class InputAndSensorTest {
+class InputMappingTest {
 
     @Test
     fun buttonMappingCoversFourFingers() {
@@ -34,6 +35,8 @@ class InputAndSensorTest {
         s.computeTargets(-1, false, out)
         assertTrue(out[FINGER_THUMB])
         assertFalse(out[FINGER_INDEX] || out[FINGER_MIDDLE] || out[FINGER_RING])
+        assertTrue(s.triggerHeld(-1))
+        assertFalse(s.triggerHeld(1))
         s.press(-1, InputButton.ZL, false)
         s.press(1, InputButton.ZR, true)
         s.computeTargets(1, false, out)
@@ -87,60 +90,33 @@ class InputAndSensorTest {
     }
 
     @Test
-    fun sensorGyroIntegrationIsTimestampBased() {
-        val speed = (PI / 2).toFloat()
-        // Редкие события по 50 мс (20 шагов = 1 с).
-        val a = SensorFusion()
-        var ts = 0L
-        a.updateGyro(ts, 0f, speed, 0f)
-        repeat(20) {
-            ts += 50_000_000L
-            a.updateGyro(ts, 0f, speed, 0f)
-        }
-        // Частые события по 20 мс (50 шагов = те же 1 с).
-        val b = SensorFusion()
-        var ts2 = 0L
-        b.updateGyro(ts2, 0f, speed, 0f)
-        repeat(50) {
-            ts2 += 20_000_000L
-            b.updateGyro(ts2, 0f, speed, 0f)
-        }
-        assertEquals(a.quat.angle(), b.quat.angle(), 0.01f)
-        assertEquals((PI / 2).toFloat(), a.quat.angle(), 0.02f)
-        // Поворот на 90° вокруг Y переводит X в -Z.
-        val rotated = a.quat.rotate(V3(1f, 0f, 0f))
-        assertTrue(abs(rotated.x) < 0.05f)
-        assertTrue(abs(rotated.z + 1f) < 0.05f)
+    fun scanCodeMapsDpadWorkaround() {
+        assertEquals(InputButton.DPAD_UP, scanCodeToButton(544))
+        assertEquals(InputButton.DPAD_DOWN, scanCodeToButton(545))
+        assertEquals(InputButton.DPAD_LEFT, scanCodeToButton(546))
+        assertEquals(InputButton.DPAD_RIGHT, scanCodeToButton(547))
+        assertNull(scanCodeToButton(0))
+        assertNull(scanCodeToButton(548))
     }
 
     @Test
-    fun accelerometerCorrectsDriftButKeepsConsistency() {
-        val f = SensorFusion()
-        // Истинный наклон 0.3 рад, но гироскоп «уехал» до 0.6 рад (дрейф).
-        f.quat = Quat.fromAxisAngle(V3(0f, 0f, 1f), 0.6f)
-        val trueLocalUp = Quat.fromAxisAngle(V3(0f, 0f, 1f), -0.3f).rotate(V3.UP)
-        val before = f.quat.rotate(trueLocalUp)
-        assertTrue(before.y < 0.97f)
-        repeat(180) { i ->
-            f.updateAccel((i + 1) * 16_000_000L, trueLocalUp.x, trueLocalUp.y, trueLocalUp.z)
-        }
-        val after = f.quat.rotate(trueLocalUp)
-        assertTrue("worldUp=$after", after.y > 0.99f)
-        // Угол кватерниона должен стать близок к истинному 0.3 рад.
-        assertTrue(abs(f.quat.angle() - 0.3f) < 0.05f)
-    }
-
-    @Test
-    fun offsetFollowsOrientationAndIsClamped() {
-        val f = SensorFusion()
-        f.updateGyro(1_000_000L, 0f, 0f, 0f)
-        f.updateGyro(1_000_000_000L, 0f, 0f, 0f)
-        val start = f.offset
-        f.quat = Quat.fromAxisAngle(V3(0f, 1f, 0f), (PI / 2).toFloat())
-        repeat(120) { f.updateOffset(1f / 60f) }
-        assertTrue("offset=${f.offset}", f.offset.len() > 0.2f)
-        assertTrue(f.offset.len() <= f.offsetRange + 1e-4f)
-        assertTrue(start.len() < 1e-6f)
+    fun releaseSideClearsOnlyOneHand() {
+        val s = HandInputState()
+        s.press(-1, InputButton.ZL, true)
+        s.press(1, InputButton.ZR, true)
+        s.updateAxes(-1, 1f, 0f, 0.8f, 0.1f)
+        s.updateAxes(1, 0f, 0f, 0f, 0.9f)
+        s.releaseSide(-1)
+        val out = BooleanArray(FINGER_COUNT)
+        s.computeTargets(-1, true, out)
+        assertFalse(out.any { it })
+        assertFalse(s.triggerHeld(-1))
+        assertEquals(0f, s.hatX(-1), 0f)
+        assertEquals(0f, s.stickX(-1), 0f)
+        s.computeTargets(1, false, out)
+        assertTrue(out[FINGER_THUMB])
+        assertTrue(s.triggerHeld(1))
+        assertEquals(0.9f, s.stickY(1), 1e-5f)
     }
 
     @Test
