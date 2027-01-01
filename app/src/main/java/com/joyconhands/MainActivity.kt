@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -18,9 +19,10 @@ import android.view.View
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.LifecycleOwner
+import java.util.Locale
 
 // ============================================================
-// View: камера (MediaPipe руки) + Joy-Con (кнопки, BT IMU, USB)
+// View: камера (два цветных маркера cyan/red) + Joy-Con (кнопки, BT IMU, USB)
 // + физика и 3D-рендер. Датчики смартфона не используются.
 // ============================================================
 class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context) {
@@ -30,10 +32,7 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
     private val scene = SceneController()
     private val inputState = HandInputState()
     private val joyCon = JoyConManager(context.applicationContext, inputState, scene) { hudDirty = true }
-    private val cameraTracker = CameraHandTracker(context, lifecycleOwner) { frame ->
-        scene.onCameraFrame(frame)
-        hudDirty = true
-    }
+    private val cameraTracker = CameraHandTracker(context, lifecycleOwner)
 
     private val renderer = SceneRenderer(density)
     private val camera = Camera()
@@ -54,6 +53,38 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
     @Volatile private var hudDirty = true
     private var hudLines: List<Pair<String, Boolean>> = emptyList()
     private var helpVisible = false
+    private var renderHz = 0f
+    private var lastSnapshotSeq = -1L
+
+    private var pipBitmap: Bitmap? = null
+    private var pipPixelsSeq = -1L
+    private val pBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val pPipBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xE60B1220.toInt()
+    }
+    private val pPipBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFF7FB3D5.toInt()
+    }
+    private val pPipCyan = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFF20E0FF.toInt()
+    }
+    private val pPipRed = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFFFF4040.toInt()
+    }
+    private val pPipText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textAlign = Paint.Align.LEFT
+    }
+    private val pPipStatusBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xCC0C1220.toInt()
+    }
+    private val pipRect = RectF()
+    private val pipBoxRect = RectF()
 
     private class TouchButton(val id: String, val label: String) {
         val rect = RectF()
@@ -148,6 +179,16 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
     }
 
     private fun updateFrame(dt: Float) {
+        val instHz = 1f / dt.coerceAtLeast(0.001f)
+        renderHz = if (renderHz <= 0f) instHz else renderHz + (instHz - renderHz) * 0.1f
+
+        // Атомарный снимок фонового трекера: без блокировки рендера.
+        val snapshot = cameraTracker.latest()
+        if (snapshot.sequence != lastSnapshotSeq) {
+            lastSnapshotSeq = snapshot.sequence
+            scene.onCameraFrame(snapshot.frame)
+        }
+
         // Сгибы 4 пальцев из кнопок/крестовины/стика соответствующей Joy-Con.
         inputState.computeTargets(-1, useAxes = true, out = leftTargets)
         inputState.computeTargets(1, useAxes = false, out = rightTargets)
@@ -162,7 +203,7 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
         rig.update(dt, center, V3(0f, 0f, 1f), 1f)
 
         hudTimer += dt
-        if (hudTimer >= 0.2f || hudDirty) {
+        if (hudTimer >= (if (helpVisible) 0.1f else 0.2f) || hudDirty) {
             hudTimer = 0f
             hudDirty = false
             updateHud()
@@ -182,9 +223,24 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
     // ------------------------------------------------------------
     // HUD и отрисовка
     // ------------------------------------------------------------
+    private fun fmtRaw(p: MarkerPose): String {
+        val r = p.raw ?: return "raw x=— y=— area=—"
+        return String.format(Locale.US, "raw x=%.3f y=%.3f area=%.4f", r.x, r.y, r.area)
+    }
+
+    private fun fmtFiltered(p: MarkerPose): String =
+        String.format(Locale.US, "filt x=%.3f y=%.3f area=%.4f", p.x, p.y, p.area)
+
+    private fun fmtHsv(p: MarkerPose): String {
+        val r = p.raw ?: return "HSV —"
+        return String.format(Locale.US, "HSV H=%.0f S=%.0f V=%.0f", r.hue, r.sat, r.value)
+    }
+
     private fun updateHud() {
         val lDev = joyCon.leftName ?: "нет"
         val rDev = joyCon.rightName ?: "нет"
+        val snapshot = cameraTracker.latest()
+        val frame = snapshot.frame
         val camLine = when {
             !cameraGranted -> "Камера: нет разрешения"
             cameraTracker.lastError != null -> "Камера: ${cameraTracker.lastError}"
@@ -192,7 +248,7 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
                 "R=${if (scene.rightDetected) "да" else "—"} " +
                 "кадров=${cameraTracker.framesProcessed}"
         }
-        val lines = ArrayList<Pair<String, Boolean>>(16)
+        val lines = ArrayList<Pair<String, Boolean>>(24)
         lines.add("L: $lDev   R: $rDev" to true)
         lines.add("Поворот: L=${scene.leftSource().label}  R=${scene.rightSource().label}" to false)
         lines.add(camLine to false)
@@ -212,9 +268,21 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
             lines.add("— Управление —" to true)
             lines.add("ZL/ZR — захват/отпустить · L3/R3 — сброс угла" to false)
             lines.add("L: крест/стик — 4 пальца · R: Y/X/B/A — 4 пальца" to false)
-            lines.add("R или Recenter — нейтраль камеры (x0, y0, s0)" to false)
+            lines.add("R или Recenter — нейтраль камеры (x0, y0, area0)" to false)
             lines.add("Сброс куба — вернуть куб на место; InvX/Y/Z — инверсия осей" to false)
-            lines.add("Камера: X/Y от смещения, Z от масштаба ладони (0–9)" to false)
+            lines.add("Камера: L=cyan/blue, R=red; Z=sqrt(area/area0)" to false)
+            lines.add(
+                String.format(
+                    Locale.US,
+                    "FPS: трекер=%.1f Гц · рендер=%.1f Гц",
+                    frame.trackerHz,
+                    renderHz
+                ) to true
+            )
+            lines.add("L cyan  ${fmtRaw(frame.left)}" to false)
+            lines.add("        ${fmtFiltered(frame.left)}  ${fmtHsv(frame.left)}" to false)
+            lines.add("R red   ${fmtRaw(frame.right)}" to false)
+            lines.add("        ${fmtFiltered(frame.right)}  ${fmtHsv(frame.right)}" to false)
         }
         hudLines = lines
     }
@@ -230,7 +298,100 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
 
         renderer.draw(canvas, camera, scene.leftHand, scene.rightHand, scene.physics, scene.gloveScale)
         renderer.drawHud(canvas, hudLines, w, h)
+        if (helpVisible) drawDebugPip(canvas, w, h)
         drawTouchButtons(canvas, w, h)
+    }
+
+    /** Отладочное PiP-превью камеры с рамками маркеров и HSV-статусом. */
+    private fun drawDebugPip(canvas: Canvas, w: Float, h: Float) {
+        val snapshot = cameraTracker.latest()
+        val d = density
+        val pipW = 158f * d
+        val pipH = 118f * d
+        val margin = 12f * d
+        pipRect.set(w - pipW - margin, margin, w - margin, margin + pipH)
+
+        canvas.drawRoundRect(pipRect, 8f * d, 8f * d, pPipBg)
+
+        val pv = snapshot.preview
+        if (pv != null && pv.width > 0 && pv.height > 0) {
+            var bmp = pipBitmap
+            if (bmp == null || bmp.width != pv.width || bmp.height != pv.height) {
+                pipBitmap?.recycle()
+                bmp = Bitmap.createBitmap(pv.width, pv.height, Bitmap.Config.ARGB_8888)
+                pipBitmap = bmp
+                pipPixelsSeq = -1L
+            }
+            val bitmap = bmp
+            if (bitmap != null) {
+                if (pipPixelsSeq != snapshot.sequence) {
+                    bitmap.setPixels(pv.pixels, 0, pv.width, 0, 0, pv.width, pv.height)
+                    pipPixelsSeq = snapshot.sequence
+                }
+            canvas.save()
+            canvas.clipRect(pipRect)
+            canvas.translate(pipRect.centerX(), pipRect.centerY())
+            val rot = ((pv.rotationDegrees % 360) + 360) % 360
+            canvas.rotate(rot.toFloat())
+            if (pv.mirrorX) canvas.scale(-1f, 1f)
+            val swap = rot == 90 || rot == 270
+            val dw = if (swap) pipRect.height() else pipRect.width()
+            val dh = if (swap) pipRect.width() else pipRect.height()
+            val dst = RectF(-dw * 0.5f, -dh * 0.5f, dw * 0.5f, dh * 0.5f)
+            if (bitmap != null) canvas.drawBitmap(bitmap, null, dst, pBitmapPaint)
+            canvas.restore()
+            }
+        }
+
+        drawPipBox(canvas, snapshot.frame.left, pPipCyan, "L", d)
+        drawPipBox(canvas, snapshot.frame.right, pPipRed, "R", d)
+
+        // Строка HSV-статуса внизу превью.
+        val statusH = 15f * d
+        val statusTop = pipRect.bottom - statusH
+        canvas.drawRect(pipRect.left, statusTop, pipRect.right, pipRect.bottom, pPipStatusBg)
+        pPipText.textSize = 9f * d
+        val lr = snapshot.frame.left.raw
+        val rr = snapshot.frame.right.raw
+        val lTxt = if (lr != null) {
+            String.format(Locale.US, "L H=%.0f S=%.0f V=%.0f", lr.hue, lr.sat, lr.value)
+        } else "L —"
+        val rTxt = if (rr != null) {
+            String.format(Locale.US, "R H=%.0f S=%.0f V=%.0f", rr.hue, rr.sat, rr.value)
+        } else "R —"
+        val baseline = statusTop + statusH - 4f * d
+        canvas.drawText(lTxt, pipRect.left + 5f * d, baseline, pPipText)
+        pPipText.textAlign = Paint.Align.RIGHT
+        canvas.drawText(rTxt, pipRect.right - 5f * d, baseline, pPipText)
+        pPipText.textAlign = Paint.Align.LEFT
+
+        pPipBorder.strokeWidth = 1.5f * d
+        canvas.drawRoundRect(pipRect, 8f * d, 8f * d, pPipBorder)
+    }
+
+    private fun drawPipBox(
+        canvas: Canvas,
+        pose: MarkerPose,
+        paint: Paint,
+        label: String,
+        d: Float
+    ) {
+        val raw = pose.raw
+        if (raw == null && !pose.detected) return
+        val nx = raw?.x ?: pose.x
+        val ny = raw?.y ?: pose.y
+        val cx = pipRect.left + nx * pipRect.width()
+        val cy = pipRect.top + ny * pipRect.height()
+        val bw = ((raw?.bboxW?.takeIf { it > 0f } ?: pose.bboxW) * pipRect.width()).coerceAtLeast(16f * d)
+        val bh = ((raw?.bboxH?.takeIf { it > 0f } ?: pose.bboxH) * pipRect.height()).coerceAtLeast(16f * d)
+        val hw = (bw * 0.5f).coerceAtLeast(8f * d)
+        val hh = (bh * 0.5f).coerceAtLeast(8f * d)
+        pipBoxRect.set(cx - hw, cy - hh, cx + hw, cy + hh)
+        paint.strokeWidth = 2f * d
+        canvas.drawRect(pipBoxRect, paint)
+        pPipText.textSize = 10f * d
+        val ty = (pipBoxRect.top - 2f * d).coerceIn(pipRect.top + 10f * d, pipRect.bottom - 18f * d)
+        canvas.drawText(label, pipBoxRect.left.coerceIn(pipRect.left + 3f * d, pipRect.right - 12f * d), ty, pPipText)
     }
 
     private fun drawTouchButtons(canvas: Canvas, w: Float, h: Float) {
@@ -276,7 +437,10 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
 
     private fun onTouchButton(id: String) {
         when (id) {
-            "help" -> helpVisible = !helpVisible
+            "help" -> {
+                helpVisible = !helpVisible
+                cameraTracker.previewEnabled = helpVisible
+            }
             "recenter" -> recenter()
             "cube" -> resetCube()
             "invx" -> scene.invertX = !scene.invertX

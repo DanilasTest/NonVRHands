@@ -1,38 +1,144 @@
 package com.joyconhands
 
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
-/** Точка кисти из MediaPipe (нормализованные координаты кадра). */
-data class Landmark3(val x: Float, val y: Float, val z: Float)
+// ============================================================
+// Трекер двух цветных маркеров (HSV-блобы):
+// Left/синий-бирюзовый (cyan/blue) и Right/красный (red).
+// Никакого MediaPipe/скелета ладони и масштаба запястья.
+// ============================================================
 
 /**
- * Положение и ориентация ладони после зеркалирования и сглаживания.
- * x/y — нормализованный кадр (x уже зеркальный), z — глубина 0..1,
- * span — видимый размер ладони (расстояние 0–9) для расчёта глубины по масштабу.
+ * Настройки выделения цветных маркеров.
+ * H — Android/OpenCV-диапазон 0..180, S и V — 0..255.
+ * Если маркер плохо ловится при смазе — снижайте SAT/VAL_MIN;
+ * если ловит одежду — сужайте HUE-диапазоны и повышайте SAT_MIN.
  */
-data class PalmPose(
+object MarkerColorConfig {
+    // Сине-бирюзовый маркер (cyan ~ 90, blue ~ 120).
+    const val CYAN_HUE_MIN = 75f
+    const val CYAN_HUE_MAX = 130f
+    const val CYAN_SAT_MIN = 50f
+    const val CYAN_VAL_MIN = 35f
+
+    // Красный маркер: оба конца круга Hue (0..10 и 170..180).
+    const val RED_HUE_LOW_MIN = 0f
+    const val RED_HUE_LOW_MAX = 10f
+    const val RED_HUE_HIGH_MIN = 170f
+    const val RED_HUE_HIGH_MAX = 180f
+    const val RED_SAT_MIN = 50f
+    const val RED_VAL_MIN = 35f
+
+    // Геометрические фильтры компактного блоба.
+    const val MIN_AREA_FRAC = 0.00035f
+    const val MAX_AREA_FRAC = 0.08f
+    const val MIN_ASPECT = 0.35f
+    const val MAX_ASPECT = 2.85f
+    const val MIN_FILL = 0.22f
+
+    // Штраф/запрет ложных срабатываний внизу кадра (воротник, манжеты, корпус).
+    const val BODY_PENALTY_START = 0.68f
+    const val BODY_REJECT_Y = 0.92f
+
+    fun isCyan(h: Float, s: Float, v: Float): Boolean =
+        h in CYAN_HUE_MIN..CYAN_HUE_MAX && s >= CYAN_SAT_MIN && v >= CYAN_VAL_MIN
+
+    fun isRed(h: Float, s: Float, v: Float): Boolean =
+        s >= RED_SAT_MIN && v >= RED_VAL_MIN && (
+            (h >= RED_HUE_LOW_MIN && h <= RED_HUE_LOW_MAX) ||
+                (h >= RED_HUE_HIGH_MIN && h <= RED_HUE_HIGH_MAX)
+            )
+
+    fun isMarker(color: MarkerColor, h: Float, s: Float, v: Float): Boolean =
+        if (color == MarkerColor.CYAN) isCyan(h, s, v) else isRed(h, s, v)
+}
+
+enum class MarkerColor { CYAN, RED }
+
+data class Hsv(val h: Float, val s: Float, val v: Float)
+
+/** Сырые данные найденного маркера (до alpha-beta фильтрации). */
+data class RawMarkerInfo(
     val x: Float,
     val y: Float,
-    val z: Float,
-    val quat: Quat,
-    val detected: Boolean,
-    val span: Float = 0f
+    val area: Float,
+    val bboxW: Float,
+    val bboxH: Float,
+    val hue: Float,
+    val sat: Float,
+    val value: Float,
+    val quality: Float
+)
+
+/**
+ * Позиция маркера в нормализованных координатах кадра (0..1):
+ * x уже зеркальный (как фронтальная камера для пользователя), y направлен вниз.
+ * area — доля площади кадра, vx/vy — скорость в долях кадра в секунду.
+ */
+data class MarkerPose(
+    val x: Float,
+    val y: Float,
+    val area: Float = 0.01f,
+    val vx: Float = 0f,
+    val vy: Float = 0f,
+    val detected: Boolean = true,
+    val raw: RawMarkerInfo? = null,
+    val bboxW: Float = 0f,
+    val bboxH: Float = 0f
 )
 
 data class HandTrackFrame(
-    val left: PalmPose,
-    val right: PalmPose,
-    val timestampSec: Float = 0f
+    val left: MarkerPose = MarkerPose(0.25f, 0.5f, detected = false),
+    val right: MarkerPose = MarkerPose(0.75f, 0.5f, detected = false),
+    val timestampSec: Float = 0f,
+    val trackerHz: Float = 0f
 )
 
-/** Адаптивный One Euro Filter для подавления дрожания и отсутствия отставания при взмахе. */
+/** Маленькое отладочное превью кадра (строится только при открытой справке). */
+class MarkerPreview(
+    val width: Int,
+    val height: Int,
+    val pixels: IntArray,
+    val rotationDegrees: Int,
+    val mirrorX: Boolean
+)
+
+/** Атомарный снимок результата фонового анализатора для рендера без блокировок. */
+data class MarkerSnapshot(
+    val frame: HandTrackFrame = HandTrackFrame(),
+    val preview: MarkerPreview? = null,
+    val sequence: Long = 0L
+)
+
+class MarkerAtomicState {
+    private val ref = AtomicReference(MarkerSnapshot())
+
+    fun get(): MarkerSnapshot = ref.get()
+    fun set(snapshot: MarkerSnapshot) {
+        ref.set(snapshot)
+    }
+}
+
+/**
+ * Адаптивный One Euro Filter (используется в рендере для 60 FPS интерполяции).
+ * Значения по умолчанию: minCutoff=1.2, beta=0.08, dCutoff=1.0.
+ */
 class OneEuroFilter(
-    var minCutoff: Float = 0.8f,
-    var beta: Float = 0.15f,
+    var minCutoff: Float = 1.2f,
+    var beta: Float = 0.08f,
     var dCutoff: Float = 1.0f
 ) {
     private var initialized = false
@@ -67,310 +173,600 @@ class OneEuroFilter(
     }
 }
 
-object HandPoseEstimator {
-    const val LANDMARK_COUNT = 21
-    const val SPAN_FAR = 0.06f
-    const val SPAN_NEAR = 0.20f
+// ------------------------------------------------------------
+// Прямое чтение YUV_420_888 из ByteBuffer (шаг 2 или 4)
+// ------------------------------------------------------------
+class MarkerHsvFrame(
+    val width: Int,
+    val height: Int,
+    val hue: FloatArray,
+    val sat: FloatArray,
+    val value: FloatArray,
+    val preview: MarkerPreview? = null
+)
+
+object MarkerYuvReader {
+    const val DEFAULT_STEP = 4
+    const val PREVIEW_DECIMATION = 2
+
+    class YuvPlane(
+        val buffer: ByteBuffer,
+        val rowStride: Int,
+        val pixelStride: Int
+    )
 
     /**
-     * Позиция ладони: среднее точек 0 (запястье) и 9 (основание среднего пальца),
-     * X зеркалируется (1 - x) под фронтальную камеру. Глубина Z оценивается по
-     * видимому расстоянию 0-9; span сохраняется для калибровки масштаба.
-     * Ориентация — по треугольнику 0 (запястье), 5 (указательный), 17 (мизинец).
+     * Сэмплирует YUV_420_888 напрямую из ByteBuffer с шагом [step] (2 или 4).
+     * Никаких Bitmap/JPEG/NV21 конвертаций на каждом кадре.
      */
-    fun rawPose(points: List<Landmark3>): PalmPose? {
-        if (points.size < LANDMARK_COUNT) return null
-        val wrist = points[0]
-        val indexBase = points[5]
-        val middleBase = points[9]
-        val pinkyBase = points[17]
+    fun read(
+        width: Int,
+        height: Int,
+        yPlane: YuvPlane,
+        uPlane: YuvPlane,
+        vPlane: YuvPlane,
+        step: Int = DEFAULT_STEP,
+        rotationDegrees: Int = 0,
+        mirrorX: Boolean = true,
+        previewEnabled: Boolean = false
+    ): MarkerHsvFrame {
+        val safeStep = if (step == 2) 2 else 4
+        val sw = max(1, width / safeStep)
+        val sh = max(1, height / safeStep)
+        val n = sw * sh
+        val hue = FloatArray(n)
+        val sat = FloatArray(n)
+        val value = FloatArray(n)
 
-        val mx0 = 1f - wrist.x
-        val mx9 = 1f - middleBase.x
-        val x = (mx0 + mx9) * 0.5f
-        val y = (wrist.y + middleBase.y) * 0.5f
+        val yBuf = yPlane.buffer
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+        val yLimit = yBuf.limit()
+        val uLimit = uBuf.limit()
+        val vLimit = vBuf.limit()
 
-        val span = hypot(middleBase.x - wrist.x, middleBase.y - wrist.y)
-        val depth = ((span - SPAN_FAR) / (SPAN_NEAR - SPAN_FAR)).coerceIn(0f, 1f)
+        val dec = PREVIEW_DECIMATION
+        val pw = (sw + dec - 1) / dec
+        val ph = (sh + dec - 1) / dec
+        val previewPixels = if (previewEnabled) IntArray(pw * ph) else null
 
-        // Векторы треугольника ладони в зеркальных координатах кадра.
-        val p0 = V3(1f - wrist.x, wrist.y, wrist.z)
-        val p5 = V3(1f - indexBase.x, indexBase.y, indexBase.z)
-        val p17 = V3(1f - pinkyBase.x, pinkyBase.y, pinkyBase.z)
-        val a = p5 - p0
-        val b = p17 - p0
-
-        var quat = Quat.ID
-        if (a.lenSq() > 1e-8f && b.lenSq() > 1e-8f) {
-            val xRaw = (a - b).normOr(V3.RIGHT)
-            var yAxis = (a + b).normOr(V3.UP)
-            yAxis = (yAxis - xRaw * yAxis.dot(xRaw)).normOr(V3.UP)
-            val zRaw = xRaw.cross(yAxis).normOr(V3.FWD)
-            val xAxis = yAxis.cross(zRaw).normOr(V3.RIGHT)
-
-            // Оси камеры (X вправо, Y вниз, Z от камеры) -> мировые оси сцены
-            // (X вправо, Y вверх от стола, Z к пользователю).
-            fun toWorld(v: V3) = V3(v.x, -v.z, v.y)
-            quat = Quat.fromBasis(toWorld(xAxis), toWorld(yAxis), toWorld(zRaw))
+        var idx = 0
+        for (sy in 0 until sh) {
+            val y = sy * safeStep
+            val yRow = y * yPlane.rowStride
+            val uvRowU = (y / 2) * uPlane.rowStride
+            val uvRowV = (y / 2) * vPlane.rowStride
+            val doPreviewRow = previewPixels != null && (sy % dec == 0)
+            for (sx in 0 until sw) {
+                val x = sx * safeStep
+                val yIndex = yRow + x * yPlane.pixelStride
+                val uIndex = uvRowU + (x / 2) * uPlane.pixelStride
+                val vIndex = uvRowV + (x / 2) * vPlane.pixelStride
+                val hsv = if (yIndex < yLimit && uIndex < uLimit && vIndex < vLimit) {
+                    val yy = yBuf.get(yIndex).toInt() and 0xFF
+                    val uu = uBuf.get(uIndex).toInt() and 0xFF
+                    val vv = vBuf.get(vIndex).toInt() and 0xFF
+                    yuvToHsv(yy, uu, vv)
+                } else {
+                    Hsv(0f, 0f, 0f)
+                }
+                hue[idx] = hsv.h
+                sat[idx] = hsv.s
+                value[idx] = hsv.v
+                if (doPreviewRow && sx % dec == 0) {
+                    previewPixels!![(sy / dec) * pw + (sx / dec)] = hsvToArgb(hsv.h, hsv.s, hsv.v)
+                }
+                idx++
+            }
         }
-        return PalmPose(x, y, depth, quat, true, span)
+
+        val preview = previewPixels?.let {
+            MarkerPreview(pw, ph, it, rotationDegrees, mirrorX)
+        }
+        return MarkerHsvFrame(sw, sh, hue, sat, value, preview)
+    }
+
+    fun yuvToHsv(y: Int, u: Int, v: Int): Hsv {
+        val yy = y.toFloat()
+        val uu = (u - 128).toFloat()
+        val vv = (v - 128).toFloat()
+        val r = (yy + 1.402f * vv).coerceIn(0f, 255f)
+        val g = (yy - 0.344136f * uu - 0.714136f * vv).coerceIn(0f, 255f)
+        val b = (yy + 1.772f * uu).coerceIn(0f, 255f)
+        return rgbToHsv(r, g, b)
+    }
+
+    fun rgbToHsv(r: Float, g: Float, b: Float): Hsv {
+        val mx = max(r, max(g, b))
+        val mn = min(r, min(g, b))
+        val d = mx - mn
+        var hDeg = 0f
+        if (d > 1e-5f) {
+            hDeg = when (mx) {
+                r -> 60f * (((g - b) / d) % 6f)
+                g -> 60f * ((b - r) / d + 2f)
+                else -> 60f * ((r - g) / d + 4f)
+            }
+            if (hDeg < 0f) hDeg += 360f
+        }
+        val s = if (mx <= 1e-5f) 0f else (d / mx) * 255f
+        return Hsv((hDeg / 2f).coerceIn(0f, 180f), s.coerceIn(0f, 255f), mx.coerceIn(0f, 255f))
+    }
+
+    private fun hsvToArgb(h: Float, s: Float, v: Float): Int {
+        val hh = h.coerceIn(0f, 180f) * 2f
+        val vv = v.coerceIn(0f, 255f) / 255f
+        val ss = s.coerceIn(0f, 255f) / 255f
+        val c = vv * ss
+        val x = c * (1f - abs((hh / 60f) % 2f - 1f))
+        val m = vv - c
+        val rf: Float
+        val gf: Float
+        val bf: Float
+        when {
+            hh < 60f -> { rf = c; gf = x; bf = 0f }
+            hh < 120f -> { rf = x; gf = c; bf = 0f }
+            hh < 180f -> { rf = 0f; gf = c; bf = x }
+            hh < 240f -> { rf = 0f; gf = x; bf = c }
+            hh < 300f -> { rf = x; gf = 0f; bf = c }
+            else -> { rf = c; gf = 0f; bf = x }
+        }
+        val r = ((rf + m) * 255f).roundToInt().coerceIn(0, 255)
+        val g = ((gf + m) * 255f).roundToInt().coerceIn(0, 255)
+        val b = ((bf + m) * 255f).roundToInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 }
 
-/**
- * Стабилизация двух рук:
- * - сопоставление кистей с прошлыми позициями nearest-neighbor + гистерезис смены
- *   стороны на несколько кадров (руки не меняются местами при скрещивании);
- * - отдельные адаптивные One-Euro фильтры X/Y/Z/масштаба;
- * - отбрасывание выбросов по максимальной скорости за кадр;
- * - инерционное удержание до holdTimeoutSec при кратковременной потере;
- * - мягкое ограничение координат у краёв кадра.
- */
-class HandTrackerState(
-    var holdTimeoutSec: Float = 0.30f,
-    var maxSpeedPerSec: Float = 2.6f,
-    var maxJumpFloor: Float = 0.12f,
-    var swapHysteresisFrames: Int = 3
+// ------------------------------------------------------------
+// HSV-детектор блобов + морфологическое открытие
+// ------------------------------------------------------------
+data class MarkerBlob(
+    val x: Float,
+    val y: Float,
+    val area: Float,
+    val bboxW: Float,
+    val bboxH: Float,
+    val fill: Float,
+    val aspect: Float,
+    val hue: Float,
+    val sat: Float,
+    val value: Float,
+    val quality: Float
 ) {
-    private class SideState(initialX: Float, initialY: Float, initialZ: Float) {
-        // minCutoff 0.8 / beta 0.15 для X/Y; 0.6 / 0.10 для глубины/масштаба.
-        val fx = OneEuroFilter(0.8f, 0.15f, 1.0f)
-        val fy = OneEuroFilter(0.8f, 0.15f, 1.0f)
-        val fz = OneEuroFilter(0.6f, 0.10f, 1.0f)
-        val fSpan = OneEuroFilter(0.6f, 0.10f, 1.0f)
-        var pose = PalmPose(initialX, initialY, initialZ, Quat.ID, false)
-        var vx = 0f
-        var vy = 0f
-        var holdElapsed = 0f
-        var everTracked = false
-        var rejectedFrames = 0
-        var wasLost = false
-        var forceSnap = false
-        // Сырая траектория для nearest-neighbor и прогноза при скрещивании.
-        var hasLastRaw = false
-        var lastRawX = 0f
-        var lastRawY = 0f
-        var rawVx = 0f
-        var rawVy = 0f
-        var lastRawTime = 0f
+    /** Перевод центра/рамки из ориентации сенсора в вертикальный зеркальный кадр. */
+    fun transformed(rotationDegrees: Int, mirrorX: Boolean): MarkerBlob {
+        var nx = x
+        var ny = y
+        var bw = bboxW
+        var bh = bboxH
+        when (((rotationDegrees % 360) + 360) % 360) {
+            90 -> {
+                nx = 1f - y
+                ny = x
+                val t = bw; bw = bh; bh = t
+            }
+            180 -> {
+                nx = 1f - x
+                ny = 1f - y
+            }
+            270 -> {
+                nx = y
+                ny = 1f - x
+                val t = bw; bw = bh; bh = t
+            }
+        }
+        if (mirrorX) nx = 1f - nx
+        return copy(x = nx, y = ny, bboxW = bw, bboxH = bh)
+    }
+}
+
+data class MarkerDetections(
+    val cyan: List<MarkerBlob>,
+    val red: List<MarkerBlob>
+)
+
+class MarkerDetector {
+    private var cyanMask = BooleanArray(0)
+    private var redMask = BooleanArray(0)
+    private var tmpMask = BooleanArray(0)
+    private var queue = IntArray(0)
+
+    fun detect(frame: MarkerHsvFrame): MarkerDetections {
+        val w = frame.width
+        val h = frame.height
+        val n = w * h
+        ensure(n)
+        val hue = frame.hue
+        val sat = frame.sat
+        val value = frame.value
+        curHue = hue
+        curSat = sat
+        curVal = value
+        for (i in 0 until n) {
+            val hh = hue[i]
+            val ss = sat[i]
+            val vv = value[i]
+            cyanMask[i] = MarkerColorConfig.isCyan(hh, ss, vv)
+            redMask[i] = MarkerColorConfig.isRed(hh, ss, vv)
+        }
+        openMask(cyanMask, tmpMask, w, h)
+        openMask(redMask, tmpMask, w, h)
+        val cyan = extractBlobs(cyanMask, w, h)
+        val red = extractBlobs(redMask, w, h)
+        return MarkerDetections(cyan, red)
     }
 
-    private val left = SideState(0.25f, 0.5f, 0.5f)
-    private val right = SideState(0.75f, 0.5f, 0.5f)
-    private var lastTimestamp = 0f
-    private var swapCandidateFrames = 0
-    private var preferSwap = false
+    private fun ensure(n: Int) {
+        if (cyanMask.size < n) {
+            cyanMask = BooleanArray(n)
+            redMask = BooleanArray(n)
+            tmpMask = BooleanArray(n)
+            queue = IntArray(n)
+        }
+    }
 
-    var frame = HandTrackFrame(left.pose, right.pose)
-        private set
-
-    fun update(rawHands: List<List<Landmark3>>, timestampSec: Float): HandTrackFrame {
-        val dt = if (lastTimestamp == 0f) 1f / 30f else (timestampSec - lastTimestamp).coerceIn(0.005f, 0.1f)
-        val rawDt = if (lastTimestamp == 0f) 1f / 30f else (timestampSec - lastTimestamp).coerceAtLeast(0.005f)
-        lastTimestamp = timestampSec
-
-        val poses = rawHands.mapNotNull { HandPoseEstimator.rawPose(it) }.sortedBy { it.x }
-        var rawLeft: PalmPose? = null
-        var rawRight: PalmPose? = null
-
-        if (poses.size == 1) {
-            val p = poses[0]
-            val dL = distToSide(p, left, timestampSec)
-            val dR = distToSide(p, right, timestampSec)
-            when {
-                left.everTracked && right.everTracked -> if (dL <= dR) rawLeft = p else rawRight = p
-                left.everTracked -> if (dL < 0.25f || p.x < 0.5f) rawLeft = p else rawRight = p
-                right.everTracked -> if (dR < 0.25f || p.x >= 0.5f) rawRight = p else rawLeft = p
-                p.x < 0.5f -> rawLeft = p
-                else -> rawRight = p
-            }
-        } else if (poses.size >= 2) {
-            val p0 = poses[0]
-            val p1 = poses[1]
-            // Nearest-neighbor по прогнозу сырой позиции с учётом скорости:
-            // при скрещивании кисти не путаются местами.
-            val costNormal = distToSide(p0, left, timestampSec) + distToSide(p1, right, timestampSec)
-            val costSwap = distToSide(p0, right, timestampSec) + distToSide(p1, left, timestampSec)
-            val bothTracked = left.everTracked && right.everTracked
-            var pendingHold = false
-            if (!bothTracked) {
-                preferSwap = costSwap < costNormal
-                swapCandidateFrames = 0
-            } else {
-                // Гистерезис: смена соответствия рук принимается только после
-                // нескольких подряд кадров с устойчиво лучшим сопоставлением.
-                val wantSwap = costSwap < costNormal
-                if (wantSwap != preferSwap) {
-                    swapCandidateFrames++
-                    if (swapCandidateFrames >= swapHysteresisFrames) {
-                        preferSwap = wantSwap
-                        swapCandidateFrames = 0
-                        left.forceSnap = true
-                        right.forceSnap = true
-                    } else {
-                        pendingHold = true
+    /** Морфологическое открытие: erode 3x3, затем dilate 3x3. */
+    private fun openMask(mask: BooleanArray, tmp: BooleanArray, w: Int, h: Int) {
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val p = row + x
+                var on = x > 0 && y > 0 && x < w - 1 && y < h - 1 && mask[p]
+                if (on) {
+                    var ok = true
+                    var dy = -1
+                    while (dy <= 1 && ok) {
+                        val r2 = (y + dy) * w
+                        var dx = -1
+                        while (dx <= 1) {
+                            if (!mask[r2 + x + dx]) {
+                                ok = false
+                                break
+                            }
+                            dx++
+                        }
+                        dy++
                     }
-                } else {
-                    swapCandidateFrames = 0
+                    on = ok
+                }
+                tmp[p] = on
+            }
+        }
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                var on = false
+                var dy = -1
+                while (dy <= 1 && !on) {
+                    val yy = y + dy
+                    if (yy in 0 until h) {
+                        val r2 = yy * w
+                        var dx = -1
+                        while (dx <= 1) {
+                            val xx = x + dx
+                            if (xx in 0 until w && tmp[r2 + xx]) {
+                                on = true
+                                break
+                            }
+                            dx++
+                        }
+                    }
+                    dy++
+                }
+                mask[row + x] = on
+            }
+        }
+    }
+
+    private fun extractBlobs(mask: BooleanArray, w: Int, h: Int): List<MarkerBlob> {
+        val out = ArrayList<MarkerBlob>(4)
+        val total = (w * h).toFloat()
+        for (start in 0 until w * h) {
+            if (!mask[start]) continue
+            var head = 0
+            var tail = 0
+            queue[tail++] = start
+            mask[start] = false
+            var minX = w
+            var maxX = -1
+            var minY = h
+            var maxY = -1
+            var sumX = 0f
+            var sumY = 0f
+            var sumS = 0f
+            var sumV = 0f
+            var hueCos = 0f
+            var hueSin = 0f
+            var count = 0
+            while (head < tail) {
+                val p = queue[head++]
+                val x = p % w
+                val y = p / w
+                count++
+                sumX += x + 0.5f
+                sumY += y + 0.5f
+                if (x < minX) minX = x
+                if (x > maxX) maxX = x
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
+                val angle = (pixelHue(p) * 2f) * (PI.toFloat() / 180f)
+                hueCos += cos(angle)
+                hueSin += sin(angle)
+                sumS += pixelSat(p)
+                sumV += pixelVal(p)
+                if (x > 0) {
+                    val q = p - 1
+                    if (mask[q]) { mask[q] = false; queue[tail++] = q }
+                }
+                if (x < w - 1) {
+                    val q = p + 1
+                    if (mask[q]) { mask[q] = false; queue[tail++] = q }
+                }
+                if (y > 0) {
+                    val q = p - w
+                    if (mask[q]) { mask[q] = false; queue[tail++] = q }
+                }
+                if (y < h - 1) {
+                    val q = p + w
+                    if (mask[q]) { mask[q] = false; queue[tail++] = q }
                 }
             }
-            if (pendingHold) {
-                // Короткая задержка перед сменой соответствия: ведём кисти по
-                // инерции, не назначая их заведомо неверной стороне.
-                left.forceSnap = true
-                right.forceSnap = true
-            } else if (preferSwap) {
-                rawLeft = p1
-                rawRight = p0
+            val bwPx = (maxX - minX + 1)
+            val bhPx = (maxY - minY + 1)
+            val area = count / total
+            if (area < MarkerColorConfig.MIN_AREA_FRAC || area > MarkerColorConfig.MAX_AREA_FRAC) continue
+            val bboxW = bwPx / w.toFloat()
+            val bboxH = bhPx / h.toFloat()
+            val aspect = bboxW / bboxH.coerceAtLeast(1e-4f)
+            if (aspect < MarkerColorConfig.MIN_ASPECT || aspect > MarkerColorConfig.MAX_ASPECT) continue
+            val fill = count / (bwPx * bhPx).toFloat()
+            if (fill < MarkerColorConfig.MIN_FILL) continue
+            val quality = fill * exp(-0.7f * abs(ln(aspect)))
+            var hue = ((atan2(hueSin, hueCos) / (2f * PI.toFloat())) * 180f)
+            if (hue < 0f) hue += 180f
+            out.add(
+                MarkerBlob(
+                    x = (sumX / count) / w,
+                    y = (sumY / count) / h,
+                    area = area,
+                    bboxW = bboxW,
+                    bboxH = bboxH,
+                    fill = fill,
+                    aspect = aspect,
+                    hue = hue,
+                    sat = sumS / count,
+                    value = sumV / count,
+                    quality = quality
+                )
+            )
+        }
+        out.sortByDescending { it.quality }
+        return out
+    }
+
+    // В extractBlobs маска уже содержит только пиксели нужного цвета, поэтому
+    // HSV-поля берутся из исходного кадра через ссылки, установленные в detect().
+    private var curHue: FloatArray = FloatArray(0)
+    private var curSat: FloatArray = FloatArray(0)
+    private var curVal: FloatArray = FloatArray(0)
+
+    private fun pixelHue(p: Int): Float = curHue[p]
+    private fun pixelSat(p: Int): Float = curSat[p]
+    private fun pixelVal(p: Int): Float = curVal[p]
+
+    fun reset() {
+        cyanMask.fill(false)
+        redMask.fill(false)
+        tmpMask.fill(false)
+    }
+}
+
+
+// ------------------------------------------------------------
+// Независимый alpha-beta трекер одного цвета
+// ------------------------------------------------------------
+class ColorMarkerTracker(
+    val color: MarkerColor,
+    var alphaPos: Float = 0.62f,
+    var betaPos: Float = 0.15f,
+    var alphaArea: Float = 0.35f,
+    var betaArea: Float = 0.05f,
+    var holdTimeoutSec: Float = 0.28f
+) {
+    private var initialized = false
+    private var x = 0f
+    private var y = 0f
+    private var area = 0.01f
+    private var vx = 0f
+    private var vy = 0f
+    private var vArea = 0f
+    private var lastTimestamp = 0f
+    private var missedSec = 0f
+    private var lastBboxW = 0f
+    private var lastBboxH = 0f
+
+    var pose = MarkerPose(0f, 0f, 0.01f, detected = false)
+        private set
+
+    fun reset() {
+        initialized = false
+        x = 0f; y = 0f; area = 0.01f
+        vx = 0f; vy = 0f; vArea = 0f
+        lastTimestamp = 0f
+        missedSec = 0f
+        lastBboxW = 0f; lastBboxH = 0f
+        pose = MarkerPose(0f, 0f, 0.01f, detected = false)
+    }
+
+    fun step(blobs: List<MarkerBlob>, timestampSec: Float): MarkerPose {
+        val hasPrev = lastTimestamp > 0f && timestampSec > lastTimestamp
+        val rawDt = if (hasPrev) (timestampSec - lastTimestamp).coerceIn(0.005f, 0.25f) else 1f / 30f
+        val dt = rawDt
+        lastTimestamp = timestampSec
+
+        val predX = x + vx * dt
+        val predY = y + vy * dt
+        val predArea = (area + vArea * dt).coerceAtLeast(MIN_TRACK_AREA)
+        val lostTooLong = !initialized || missedSec > holdTimeoutSec
+        val speed = hypot(vx, vy)
+        // ROI расширяется со скоростью и временем потери, а не режется жёстким лимитом.
+        val roi = (0.16f + speed * (dt + 0.08f) + missedSec * (0.15f + speed * 0.4f))
+            .coerceIn(0.16f, 0.90f)
+
+        var chosen: MarkerBlob? = null
+        var bestScore = Float.NEGATIVE_INFINITY
+        for (b in blobs) {
+            // Красный воротник/манжеты внизу кадра: жёстко отсекаем у самого низа,
+            // если текущий трек не находится там же.
+            if (b.y > MarkerColorConfig.BODY_REJECT_Y && predY < 0.82f) continue
+            // Крупный красный блоб у корпуса при стабильном треке — почти всегда
+            // воротник/манжета, а не наш маркер с плавно меняющейся площадью.
+            if (!lostTooLong && initialized && b.y > 0.72f && b.area > predArea * 2.0f) continue
+            val dist = hypot(b.x - predX, b.y - predY)
+            var score = b.quality
+            if (!lostTooLong) {
+                val t = dist / roi
+                score *= exp(-2.0f * t * t)
             } else {
-                rawLeft = p0
-                rawRight = p1
+                score *= 1f / (1f + dist * 0.8f)
+            }
+            score *= bodyPenalty(b.y)
+            val expected = predArea.coerceAtLeast(1e-5f)
+            val areaRatio = (b.area / expected).coerceAtLeast(1e-3f)
+            score *= exp(-0.65f * abs(ln(areaRatio)).coerceAtMost(2f))
+            // Резко выпавшие из ROI/траектории блобы не принимаем, пока трек жив.
+            if (!lostTooLong && score < MIN_CANDIDATE_SCORE) continue
+            if (score > bestScore) {
+                bestScore = score
+                chosen = b
             }
         }
 
-        // Проверка выброса по допустимой скорости за кадр.
-        rawLeft = rejectOutlier(rawLeft, left, timestampSec)
-        rawRight = rejectOutlier(rawRight, right, timestampSec)
-
-        val holdDt = rawDt.coerceAtMost(0.5f)
-        left.pose = smoothSide(left, rawLeft, dt, holdDt, timestampSec)
-        right.pose = smoothSide(right, rawRight, dt, holdDt, timestampSec)
-        frame = HandTrackFrame(left.pose, right.pose, timestampSec)
-        return frame
-    }
-
-    private fun distSq(a: PalmPose, b: PalmPose): Float {
-        val dx = a.x - b.x
-        val dy = a.y - b.y
-        return dx * dx + dy * dy
-    }
-
-    private fun distToSide(p: PalmPose, side: SideState, now: Float): Float {
-        if (side.hasLastRaw) {
-            val elapsed = (now - side.lastRawTime).coerceIn(0f, 0.25f)
-            val px = side.lastRawX + side.rawVx * elapsed
-            val py = side.lastRawY + side.rawVy * elapsed
-            val dx = p.x - px
-            val dy = p.y - py
-            return dx * dx + dy * dy
-        }
-        return distSq(p, side.pose)
-    }
-
-    private fun rejectOutlier(raw: PalmPose?, side: SideState, now: Float): PalmPose? {
-        if (raw == null) return null
-        if (!side.everTracked || !side.hasLastRaw || side.rejectedFrames >= 3) {
-            side.rejectedFrames = 0
-            return raw
-        }
-        val elapsed = (now - side.lastRawTime).coerceIn(0.005f, 0.25f)
-        val px = side.lastRawX + side.rawVx * elapsed
-        val py = side.lastRawY + side.rawVy * elapsed
-        val jump = hypot(raw.x - px, raw.y - py)
-        val maxJump = max(maxJumpFloor, maxSpeedPerSec * elapsed)
-        if (jump > maxJump) {
-            side.rejectedFrames++
-            return null
-        }
-        side.rejectedFrames = 0
-        return raw
-    }
-
-    private fun recordRaw(side: SideState, raw: PalmPose, now: Float) {
-        if (side.hasLastRaw) {
-            val elapsed = (now - side.lastRawTime).coerceIn(0.005f, 0.25f)
-            val nvx = ((raw.x - side.lastRawX) / elapsed).coerceIn(-3f, 3f)
-            val nvy = ((raw.y - side.lastRawY) / elapsed).coerceIn(-3f, 3f)
-            side.rawVx += (nvx - side.rawVx) * 0.65f
-            side.rawVy += (nvy - side.rawVy) * 0.65f
+        if (chosen != null) {
+            val b = chosen!!
+            if (!initialized || missedSec > holdTimeoutSec) {
+                x = b.x
+                y = b.y
+                area = b.area
+                vx = 0f
+                vy = 0f
+                vArea = 0f
+                initialized = true
+            } else {
+                val rx = b.x - predX
+                val ry = b.y - predY
+                x = predX + alphaPos * rx
+                y = predY + alphaPos * ry
+                if (dt > 1e-4f) {
+                    vx += betaPos * rx / dt
+                    vy += betaPos * ry / dt
+                }
+                val ra = b.area - predArea
+                area = (predArea + alphaArea * ra).coerceAtLeast(MIN_TRACK_AREA)
+                if (dt > 1e-4f) vArea += betaArea * ra / dt
+            }
+            if (!x.isFinite() || !y.isFinite() || !area.isFinite()) {
+                x = b.x; y = b.y; area = b.area
+                vx = 0f; vy = 0f; vArea = 0f
+            }
+            if (!vx.isFinite()) vx = 0f
+            if (!vy.isFinite()) vy = 0f
+            if (!vArea.isFinite()) vArea = 0f
+            missedSec = 0f
+            lastBboxW = b.bboxW
+            lastBboxH = b.bboxH
+            val raw = RawMarkerInfo(
+                x = b.x, y = b.y, area = b.area,
+                bboxW = b.bboxW, bboxH = b.bboxH,
+                hue = b.hue, sat = b.sat, value = b.value,
+                quality = b.quality
+            )
+            pose = MarkerPose(
+                x = x, y = y, area = area,
+                vx = vx, vy = vy,
+                detected = true,
+                raw = raw,
+                bboxW = lastBboxW,
+                bboxH = lastBboxH
+            )
+        } else if (initialized) {
+            missedSec += rawDt
+            if (missedSec <= holdTimeoutSec) {
+                // Кратковременная потеря/перекрытие/смаз: продолжаем по инерции.
+                x = predX
+                y = predY
+                area = predArea
+                val decay = exp(-3.2f * dt)
+                vx *= decay
+                vy *= decay
+                vArea *= decay
+                pose = MarkerPose(
+                    x = x, y = y, area = area,
+                    vx = vx, vy = vy,
+                    detected = true,
+                    raw = null,
+                    bboxW = lastBboxW,
+                    bboxH = lastBboxH
+                )
+            } else {
+                vx = 0f; vy = 0f; vArea = 0f
+                pose = MarkerPose(
+                    x = x, y = y, area = area,
+                    vx = 0f, vy = 0f,
+                    detected = false,
+                    raw = null,
+                    bboxW = lastBboxW,
+                    bboxH = lastBboxH
+                )
+            }
         } else {
-            side.rawVx = 0f
-            side.rawVy = 0f
+            missedSec += rawDt
+            pose = MarkerPose(
+                x = predX, y = predY, area = area.coerceAtLeast(MIN_TRACK_AREA),
+                vx = 0f, vy = 0f, detected = false,
+                raw = null, bboxW = 0f, bboxH = 0f
+            )
         }
-        side.lastRawX = raw.x
-        side.lastRawY = raw.y
-        side.lastRawTime = now
-        side.hasLastRaw = true
+        return pose
     }
 
-    private fun smoothSide(side: SideState, raw: PalmPose?, dt: Float, holdDt: Float, now: Float): PalmPose {
-        val prev = side.pose
-        if (raw != null) {
-            recordRaw(side, raw, now)
-            if (!prev.detected || side.wasLost || side.forceSnap) {
-                side.fx.reset(); side.fy.reset(); side.fz.reset(); side.fSpan.reset()
-                side.vx = 0f; side.vy = 0f
-                side.wasLost = false
-                side.forceSnap = false
-            }
-            val spanIn = spanOf(raw)
-            val sx = softClamp(side.fx.update(raw.x, dt))
-            val sy = softClamp(side.fy.update(raw.y, dt))
-            val sz = side.fz.update(raw.z, dt).coerceIn(0f, 1f)
-            val ss = side.fSpan.update(spanIn, dt).coerceAtLeast(0.01f)
-            if (prev.detected) {
-                val nvx = ((sx - prev.x) / max(dt, 1e-3f)).coerceIn(-3f, 3f)
-                val nvy = ((sy - prev.y) / max(dt, 1e-3f)).coerceIn(-3f, 3f)
-                side.vx += (nvx - side.vx) * 0.55f
-                side.vy += (nvy - side.vy) * 0.55f
-            } else {
-                side.vx = 0f; side.vy = 0f
-            }
-            val kRot = (1f - exp(-14f * dt)).coerceIn(0.05f, 0.6f)
-            val q = if (prev.detected) Quat.slerp(prev.quat, raw.quat, kRot) else raw.quat
-            side.holdElapsed = 0f
-            side.everTracked = true
-            return PalmPose(sx, sy, sz, q, true, ss)
-        }
-
-        // Нет нового наблюдения: сначала удерживаем по инерции, затем скрываем.
-        side.holdElapsed += holdDt
-        if (prev.detected && side.holdElapsed <= holdTimeoutSec) {
-            val decay = exp(-dt * 6f)
-            val nx = softClamp(prev.x + side.vx * dt)
-            val ny = softClamp(prev.y + side.vy * dt)
-            side.vx *= decay
-            side.vy *= decay
-            side.everTracked = true
-            return prev.copy(x = nx, y = ny, detected = true)
-        }
-        if (prev.detected) side.wasLost = true
-        side.vx = 0f; side.vy = 0f
-        // Сбрасываем фильтры, чтобы при возврате руки позиция подхватилась без рывка.
-        side.fx.reset(); side.fy.reset(); side.fz.reset(); side.fSpan.reset()
-        return prev.copy(detected = false)
+    private fun bodyPenalty(y: Float): Float {
+        val start = MarkerColorConfig.BODY_PENALTY_START
+        if (y <= start) return 1f
+        val t = ((y - start) / (1f - start)).coerceIn(0f, 1f)
+        return (1f - 0.85f * t * t).coerceAtLeast(0.12f)
     }
 
-    private fun spanOf(p: PalmPose): Float =
-        if (p.span > 1e-4f) p.span
-        else HandPoseEstimator.SPAN_FAR + p.z.coerceIn(0f, 1f) * (HandPoseEstimator.SPAN_NEAR - HandPoseEstimator.SPAN_FAR)
+    companion object {
+        const val MIN_TRACK_AREA = 1e-5f
+        const val MIN_CANDIDATE_SCORE = 0.015f
+    }
+}
 
-    /** Мягкое ограничение у краёв кадра вместо обрыва трекинга. */
-    private fun softClamp(v: Float): Float {
-        val lo = 0.04f
-        val hi = 0.96f
-        val knee = 0.12f
-        return when {
-            v < lo -> (lo + (v - lo) * knee).coerceAtLeast(0.005f)
-            v > hi -> (hi + (v - hi) * knee).coerceAtMost(0.995f)
-            else -> v
-        }
+/** Два независимых трекера: Left = cyan/blue, Right = red. */
+class MarkerTrackingPipeline(
+    val detector: MarkerDetector = MarkerDetector(),
+    val leftTracker: ColorMarkerTracker = ColorMarkerTracker(MarkerColor.CYAN),
+    val rightTracker: ColorMarkerTracker = ColorMarkerTracker(MarkerColor.RED)
+) {
+    fun update(
+        frame: MarkerHsvFrame,
+        timestampSec: Float,
+        rotationDegrees: Int = 0,
+        mirrorX: Boolean = true
+    ): HandTrackFrame {
+        val detections = detector.detect(frame)
+        val cyan = detections.cyan.map { it.transformed(rotationDegrees, mirrorX) }
+        val red = detections.red.map { it.transformed(rotationDegrees, mirrorX) }
+        val left = leftTracker.step(cyan, timestampSec)
+        val right = rightTracker.step(red, timestampSec)
+        return HandTrackFrame(left, right, timestampSec)
     }
 
     fun reset() {
-        left.fx.reset(); left.fy.reset(); left.fz.reset(); left.fSpan.reset()
-        right.fx.reset(); right.fy.reset(); right.fz.reset(); right.fSpan.reset()
-        left.pose = PalmPose(0.25f, 0.5f, 0.5f, Quat.ID, false)
-        right.pose = PalmPose(0.75f, 0.5f, 0.5f, Quat.ID, false)
-        for (s in listOf(left, right)) {
-            s.vx = 0f; s.vy = 0f; s.holdElapsed = 0f
-            s.everTracked = false; s.wasLost = false; s.forceSnap = false
-            s.rejectedFrames = 0; s.hasLastRaw = false
-            s.rawVx = 0f; s.rawVy = 0f
-        }
-        lastTimestamp = 0f
-        swapCandidateFrames = 0
-        preferSwap = false
-        frame = HandTrackFrame(left.pose, right.pose)
+        detector.reset()
+        leftTracker.reset()
+        rightTracker.reset()
     }
 }

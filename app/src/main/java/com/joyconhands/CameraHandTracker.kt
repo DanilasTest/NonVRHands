@@ -1,8 +1,6 @@
 package com.joyconhands
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -14,71 +12,53 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.lifecycle.LifecycleOwner
-import com.google.mediapipe.framework.image.BitmapImageBuilder
-import com.google.mediapipe.tasks.core.BaseOptions
-import com.google.mediapipe.tasks.core.Delegate
-import com.google.mediapipe.tasks.vision.core.RunningMode
-import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
-import java.nio.ByteBuffer
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * Трекинг двух рук через CameraX (фронтальная камера) + MediaPipe Hand Landmarker.
- * Наружу отдаёт сглаженные PalmPose для левой/правой руки в главный поток.
+ * Трекинг двух цветных маркеров через CameraX (фронтальная камера):
+ * Left = сине-бирюзовый (cyan/blue), Right = красный.
+ * Кадр YUV_420_888 читается напрямую из ByteBuffer с шагом step (2/4),
+ * HSV-анализ и alpha-beta трекинг идут в фоновом потоке. Результат
+ * публикуется в атомарный MarkerAtomicState, рендер его не блокирует.
  */
 class CameraHandTracker(
     private val context: Context,
-    private val lifecycleOwner: LifecycleOwner,
-    private val onFrame: (HandTrackFrame) -> Unit
+    private val lifecycleOwner: LifecycleOwner
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainExecutor = Executor { r -> mainHandler.post(r) }
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-    private val trackerState = HandTrackerState()
-    private val lock = Any()
+    private val pipeline = MarkerTrackingPipeline()
+    private val atomic = MarkerAtomicState()
 
     @Volatile private var active = false
-    @Volatile private var landmarker: HandLandmarker? = null
     @Volatile private var provider: ProcessCameraProvider? = null
     @Volatile var lastError: String? = null
         private set
-    @Volatile var handsDetected: Int = 0
-        private set
     @Volatile var framesProcessed: Int = 0
         private set
-    @Volatile var qualityRejects: Int = 0
+    @Volatile var trackerHz: Float = 0f
         private set
+
+    /** Включает сбор маленького превью для PiP (только при открытой справке). */
+    @Volatile var previewEnabled: Boolean = false
+
     private var lastTimestampMs = 0L
-    private var lastInferenceMs = 0L
+    private var lastAnalysisMs = 0L
+    private var sequence = 0L
+
+    fun latest(): MarkerSnapshot = atomic.get()
 
     fun start() {
         if (active) return
         active = true
         lastError = null
-        try {
-            val baseOptions = BaseOptions.builder()
-                .setModelAssetPath(MODEL_ASSET)
-                .setDelegate(Delegate.CPU)
-                .build()
-            val options = HandLandmarker.HandLandmarkerOptions.builder()
-                .setBaseOptions(baseOptions)
-                .setRunningMode(RunningMode.VIDEO)
-                .setNumHands(2)
-                // Раздельные пороги: первичное обнаружение строже, удержание трекинга мягче.
-                .setMinHandDetectionConfidence(0.55f)
-                .setMinHandPresenceConfidence(0.35f)
-                .setMinTrackingConfidence(0.35f)
-                .build()
-            landmarker = HandLandmarker.createFromOptions(context.applicationContext, options)
-            Log.i(TAG, "MediaPipe HandLandmarker создан, numHands=2, модель=$MODEL_ASSET")
-        } catch (t: Throwable) {
-            lastError = "MediaPipe: ${t.javaClass.simpleName}: ${t.message}"
-            Log.e(TAG, "Не удалось создать HandLandmarker", t)
-            active = false
-            return
-        }
+        lastTimestampMs = 0L
+        lastAnalysisMs = 0L
+        trackerHz = 0f
+        framesProcessed = 0
         bindCamera()
     }
 
@@ -98,7 +78,7 @@ class CameraHandTracker(
                     @Suppress("DEPRECATION")
                     val analysis = ImageAnalysis.Builder()
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                         .setTargetResolution(Size(640, 480))
                         .setTargetRotation(displayRotation)
                         .build()
@@ -111,8 +91,12 @@ class CameraHandTracker(
                     )
                     applySoftExposure(camera)
                     lastError = null
-                    Log.i(TAG, "CameraX фронтальная камера привязана: RGBA_8888 640x480, " +
-                        "displayRotation=$displayRotation (sensorOrientation учитывается CameraX), 2 руки")
+                    Log.i(
+                        TAG,
+                        "CameraX фронтальная камера привязана: YUV_420_888 640x480 " +
+                            "step=${MarkerYuvReader.DEFAULT_STEP}, displayRotation=$displayRotation, " +
+                            "маркеры cyan/red"
+                    )
                 } catch (t: Throwable) {
                     lastError = "CameraX: ${t.javaClass.simpleName}: ${t.message}"
                     Log.e(TAG, "Ошибка привязки фронтальной камеры", t)
@@ -142,68 +126,56 @@ class CameraHandTracker(
         }
     }
 
-    /** Проверка качества кадра по средней яркости (защита от пересвета/темноты). */
-    private fun isExposureUsable(bitmap: Bitmap): Boolean {
-        val w = bitmap.width
-        val h = bitmap.height
-        if (w < 8 || h < 8) return false
-        var sum = 0f
-        var count = 0
-        val steps = 6
-        for (iy in 0 until steps) {
-            val y = ((iy + 0.5f) * h / steps).toInt().coerceIn(0, h - 1)
-            for (ix in 0 until steps) {
-                val x = ((ix + 0.5f) * w / steps).toInt().coerceIn(0, w - 1)
-                val c = bitmap.getPixel(x, y)
-                val luma = 0.299f * ((c shr 16) and 0xFF) +
-                    0.587f * ((c shr 8) and 0xFF) +
-                    0.114f * (c and 0xFF)
-                sum += luma
-                count++
-            }
-        }
-        val avg = sum / count.coerceAtLeast(1)
-        return avg in 8f..247f
-    }
-
     private fun processImage(image: ImageProxy) {
         try {
             if (!active) return
-            val bitmap = rgbaToBitmap(image) ?: return
+            val planes = image.planes
+            if (planes.size < 3) return
+            val yPlane = MarkerYuvReader.YuvPlane(planes[0].buffer, planes[0].rowStride, planes[0].pixelStride)
+            val uPlane = MarkerYuvReader.YuvPlane(planes[1].buffer, planes[1].rowStride, planes[1].pixelStride)
+            val vPlane = MarkerYuvReader.YuvPlane(planes[2].buffer, planes[2].rowStride, planes[2].pixelStride)
+            val rotation = image.imageInfo.rotationDegrees
+
+            // Прямое чтение YUV_420_888 из ByteBuffer с шагом 2 или 4.
+            val hsv = MarkerYuvReader.read(
+                width = image.width,
+                height = image.height,
+                yPlane = yPlane,
+                uPlane = uPlane,
+                vPlane = vPlane,
+                step = MarkerYuvReader.DEFAULT_STEP,
+                rotationDegrees = rotation,
+                mirrorX = true,
+                previewEnabled = previewEnabled
+            )
+
             val timestampMs = maxOf(SystemClock.uptimeMillis(), lastTimestampMs + 1)
             lastTimestampMs = timestampMs
             val timestampSec = timestampMs / 1000f
 
-            if (!isExposureUsable(bitmap)) {
-                qualityRejects++
-                if (!bitmap.isRecycled) bitmap.recycle()
-                return
-            }
-            // Когда обе/одна кисть уверенно отслеживаются, полный инференс идёт реже
-            // (MediaPipe VIDEO сам ведёт ROI-трекинг, а рендер плавно экстраполирует).
-            if (handsDetected > 0 && lastInferenceMs > 0L &&
-                timestampMs - lastInferenceMs < TRACKED_INFERENCE_INTERVAL_MS
-            ) {
-                if (!bitmap.isRecycled) bitmap.recycle()
-                return
-            }
-            lastInferenceMs = timestampMs
-            val mpImage = BitmapImageBuilder(bitmap).build()
-            val lm = landmarker
-            if (lm == null) {
-                if (!bitmap.isRecycled) bitmap.recycle()
-                return
-            }
-            val result = synchronized(lock) { lm.detectForVideo(mpImage, timestampMs) }
-            if (!bitmap.isRecycled) bitmap.recycle()
+            val frame = pipeline.update(
+                frame = hsv,
+                timestampSec = timestampSec,
+                rotationDegrees = rotation,
+                mirrorX = true
+            )
 
-            val hands = result.landmarks().map { hand ->
-                hand.map { p -> Landmark3(p.x(), p.y(), p.z()) }
+            if (lastAnalysisMs > 0L) {
+                val dtSec = (timestampMs - lastAnalysisMs) / 1000f
+                if (dtSec > 0.002f && dtSec < 1f) {
+                    val instHz = 1f / dtSec
+                    trackerHz = if (trackerHz <= 0f) instHz else trackerHz + (instHz - trackerHz) * 0.12f
+                }
             }
-            val frame = trackerState.update(hands, timestampSec)
-            handsDetected = hands.size
+            lastAnalysisMs = timestampMs
             framesProcessed++
-            mainHandler.post { onFrame(frame) }
+            sequence++
+            val snapshot = MarkerSnapshot(
+                frame = frame.copy(trackerHz = trackerHz),
+                preview = hsv.preview,
+                sequence = sequence
+            )
+            atomic.set(snapshot)
         } catch (t: Throwable) {
             Log.w(TAG, "Ошибка обработки кадра камеры: ${t.message}")
         } finally {
@@ -211,65 +183,21 @@ class CameraHandTracker(
         }
     }
 
-    /** ImageProxy в формате RGBA_8888 -> Bitmap с учётом rotationDegrees. */
-    private fun rgbaToBitmap(image: ImageProxy): Bitmap? {
-        val plane = image.planes.firstOrNull() ?: return null
-        val width = image.width
-        val height = image.height
-        if (width <= 0 || height <= 0) return null
-        val buffer: ByteBuffer = plane.buffer.duplicate()
-        val rowStride = plane.rowStride
-        val rowBytes = width * 4
-        val raw = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        if (plane.pixelStride == 4 && rowStride == rowBytes) {
-            buffer.rewind()
-            raw.copyPixelsFromBuffer(buffer)
-        } else {
-            val out = ByteArray(rowBytes * height)
-            val row = ByteArray(rowBytes)
-            for (y in 0 until height) {
-                val start = y * rowStride
-                if (start + rowBytes > buffer.limit()) break
-                buffer.position(start)
-                buffer.get(row, 0, rowBytes)
-                System.arraycopy(row, 0, out, y * rowBytes, rowBytes)
-            }
-            raw.copyPixelsFromBuffer(ByteBuffer.wrap(out))
-        }
-        val rotation = image.imageInfo.rotationDegrees
-        if (rotation == 0) return raw
-        return try {
-            val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-            val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
-            if (rotated !== raw) raw.recycle()
-            rotated
-        } catch (t: Throwable) {
-            Log.w(TAG, "Не удалось повернуть кадр на $rotation°: ${t.message}")
-            raw
-        }
-    }
-
     fun stop() {
-        if (!active && landmarker == null) return
+        if (!active && provider == null) return
         active = false
         val p = provider
         provider = null
         try {
             mainHandler.post { p?.unbindAll() }
         } catch (_: Throwable) {}
-        synchronized(lock) {
-            try {
-                landmarker?.close()
-            } catch (_: Throwable) {}
-            landmarker = null
-        }
-        trackerState.reset()
-        handsDetected = 0
+        pipeline.reset()
+        atomic.set(MarkerSnapshot())
+        trackerHz = 0f
+        lastAnalysisMs = 0L
     }
 
     companion object {
         private const val TAG = "CameraHandTracker"
-        private const val MODEL_ASSET = "hand_landmarker.task"
-        private const val TRACKED_INFERENCE_INTERVAL_MS = 50L
     }
 }

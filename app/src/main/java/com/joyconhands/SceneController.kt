@@ -2,15 +2,17 @@ package com.joyconhands
 
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.sqrt
 
 /**
  * Сцена гибридного управления:
- * - руки и их позиция/ориентация приходят только с камеры (MediaPipe);
- * - X/Y считаются от смещения относительно калиброванной нейтрали, Z — от
- *   изменения видимого масштаба ладони (0–9) относительно s0;
+ * - руки следуют за двумя цветными маркерами с камеры (Left cyan/blue, Right red);
+ * - X/Y — от смещения маркера относительно калибровки Recenter (x0, y0);
+ * - Z — от сглаженного sqrt(area / area0) относительно калибровки Recenter;
+ * - в рендере позиция мягко интерполируется/экстраполируется One-Euro фильтром;
  * - захват предметов курками ZL/ZR в магнитном радиусе курсора руки;
  * - вращение удерживаемого предмета по цепочке приоритетов:
- *   Bluetooth IMU Joy-Con -> USB-OTG IMU Joy-Con -> ориентация ладони с камеры.
+ *   Bluetooth IMU Joy-Con -> USB-OTG IMU Joy-Con -> ручная докрутка стиком/крестовиной.
  * Датчики смартфона не используются.
  */
 class SceneController(
@@ -49,62 +51,34 @@ class SceneController(
         var ready = false
         var x0 = 0.5f
         var y0 = 0.5f
-        var s0 = 0.12f
-    }
-
-    private class SmoothSpring(var current: V3) {
-        var velocity = V3.ZERO
-
-        fun snap(p: V3) {
-            current = p
-            velocity = V3.ZERO
-        }
-
-        /** Критически демпфированная пружина (SmoothDamp) по каждой оси. */
-        fun update(target: V3, smoothTime: Float, dt: Float): V3 {
-            val st = smoothTime.coerceAtLeast(1e-4f)
-            val omega = 2f / st
-            val x = omega * dt.coerceAtLeast(0f)
-            val exp = 1f / (1f + x + 0.48f * x * x + 0.235f * x * x * x)
-
-            fun damp(cur: Float, vel: Float, tar: Float): Pair<Float, Float> {
-                val change = cur - tar
-                val temp = (vel + omega * change) * dt
-                val newVel = (vel - omega * temp) * exp
-                val newCur = tar + (change + temp) * exp
-                return newCur to newVel
-            }
-
-            val (cx, vx) = damp(current.x, velocity.x, target.x)
-            val (cy, vy) = damp(current.y, velocity.y, target.y)
-            val (cz, vz) = damp(current.z, velocity.z, target.z)
-            current = V3(cx, cy, cz)
-            velocity = V3(vx, vy, vz)
-            return current
-        }
+        var area0 = 0.01f
     }
 
     private class HandMotion(val base: V3) {
         val calib = Calibration()
-        val spring = SmoothSpring(base)
-        var targetPos = base
-        var cameraVel = V3.ZERO
-        var targetStamp = 0f
-        var hasTarget = false
+        // Рендер-фильтры: minCutoff=1.2, beta=0.08 (см. OneEuroFilter).
+        val fx = OneEuroFilter(1.2f, 0.08f, 1.0f)
+        val fy = OneEuroFilter(1.2f, 0.08f, 1.0f)
+        val fa = OneEuroFilter(1.2f, 0.08f, 1.0f)
+        var latest: MarkerPose? = null
+        var frameAge = 0f
+        var filteredX = 0.5f
+        var filteredY = 0.5f
+        var filteredArea = 0.01f
+        var hasFiltered = false
+        var wasDetected = false
+        var detected = false
+        var worldPos = base
     }
 
     private val leftMotion = HandMotion(leftHand.basePos)
     private val rightMotion = HandMotion(rightHand.basePos)
 
-    private var cameraLeft: PalmPose? = null
-    private var cameraRight: PalmPose? = null
     private var sceneTime = 0f
-
     private var prevLeftPos = leftWorldPos
     private var prevRightPos = rightWorldPos
     private var leftVel = V3.ZERO
     private var rightVel = V3.ZERO
-
     private var prevResetLeft = false
     private var prevResetRight = false
 
@@ -127,11 +101,15 @@ class SceneController(
     fun leftSource(): RotationSource = leftChain.activeSource()
     fun rightSource(): RotationSource = rightChain.activeSource()
 
+    /**
+     * Новый кадр маркеров из фонового анализатора. Вызывать только при
+     * изменении sequence снимка; рендер сам экстраполирует позицию между кадрами.
+     */
     fun onCameraFrame(frame: HandTrackFrame) {
-        cameraLeft = frame.left
-        cameraRight = frame.right
-        if (frame.left.detected) updateCameraTarget(frame.left, leftMotion)
-        if (frame.right.detected) updateCameraTarget(frame.right, rightMotion)
+        leftMotion.latest = frame.left
+        leftMotion.frameAge = 0f
+        rightMotion.latest = frame.right
+        rightMotion.frameAge = 0f
     }
 
     fun setBluetoothGyroBound(side: Int, bound: Boolean) = chain(side).setBluetoothBound(bound)
@@ -142,76 +120,24 @@ class SceneController(
 
     private fun chain(side: Int): SideRotationChain = if (side < 0) leftChain else rightChain
 
-    private fun spanOf(p: PalmPose): Float =
-        if (p.span > 1e-4f) p.span
-        else HandPoseEstimator.SPAN_FAR + p.z.coerceIn(0f, 1f) * (HandPoseEstimator.SPAN_NEAR - HandPoseEstimator.SPAN_FAR)
-
     private fun applyDeadZone(v: Float, zone: Float): Float = when {
         abs(v) <= zone -> 0f
         v > 0f -> v - zone
         else -> v + zone
     }
 
-    private fun updateCameraTarget(pose: PalmPose, motion: HandMotion) {
-        val span = spanOf(pose)
-        if (!motion.calib.ready) {
-            motion.calib.ready = true
-            motion.calib.x0 = pose.x
-            motion.calib.y0 = pose.y
-            motion.calib.s0 = span.coerceAtLeast(0.02f)
-        }
-        val cal = motion.calib
-        val dx = applyDeadZone(pose.x - cal.x0, deadZone)
-        val dy = applyDeadZone(pose.y - cal.y0, deadZone)
-        val dzRatio = applyDeadZone(span / cal.s0 - 1f, depthDeadZone)
+    private fun softFrame(v: Float): Float = v.coerceIn(0f, 1f)
 
-        val signX = if (invertX) -1f else 1f
-        // Экранная ось Y направлена вниз, мировая — вверх: движение рук вниз даёт -Y.
-        val signY = if (invertY) 1f else -1f
-        val signZ = if (invertZ) -1f else 1f
-
-        val offX = dx * sensX * signX
-        val offY = dy * sensY * signY
-        val offZ = dzRatio * sensZ * signZ
-
-        val rawTarget = motion.base + V3(offX, offY, offZ)
-        val target = V3(
-            rawTarget.x.coerceIn(-physics.arenaHalfX + 0.18f, physics.arenaHalfX - 0.18f),
-            rawTarget.y.coerceIn(0.28f, 1.75f),
-            rawTarget.z.coerceIn(-physics.arenaHalfZ + 0.18f, physics.arenaHalfZ - 0.18f)
-        )
-
-        val now = sceneTime
-        if (motion.hasTarget) {
-            val elapsed = now - motion.targetStamp
-            if (elapsed > 0.004f && elapsed < 0.5f) {
-                val inst = ((target - motion.targetPos) * (1f / elapsed)).clampLen(3f)
-                motion.cameraVel = V3.lerp(motion.cameraVel, inst, 0.45f)
-            } else if (elapsed >= 0.5f) {
-                motion.cameraVel = V3.ZERO
-            }
-        } else {
-            motion.cameraVel = V3.ZERO
-        }
-        motion.targetPos = target
-        motion.targetStamp = now
-        motion.hasTarget = true
-    }
-
-    /** Калибровка нейтральной позы по текущему положению рук с камеры. */
+    /** Калибровка нейтральной позы по текущему положению маркеров с камеры. */
     fun recenter() {
-        calibrate(leftMotion, cameraLeft)
-        calibrate(rightMotion, cameraRight)
-        leftMotion.spring.snap(leftMotion.base)
-        rightMotion.spring.snap(rightMotion.base)
-        leftMotion.targetPos = leftMotion.base
-        rightMotion.targetPos = rightMotion.base
-        leftMotion.cameraVel = V3.ZERO
-        rightMotion.cameraVel = V3.ZERO
-        leftMotion.targetStamp = sceneTime
-        rightMotion.targetStamp = sceneTime
-        leftMotion.hasTarget = true
-        rightMotion.hasTarget = true
+        calibrateMotion(leftMotion)
+        calibrateMotion(rightMotion)
+        leftMotion.frameAge = 0f
+        rightMotion.frameAge = 0f
+        leftMotion.worldPos = leftMotion.base
+        rightMotion.worldPos = rightMotion.base
+        leftMotion.detected = leftMotion.latest?.detected == true
+        rightMotion.detected = rightMotion.latest?.detected == true
         leftWorldPos = leftMotion.base
         rightWorldPos = rightMotion.base
         leftHand.basePos = leftMotion.base
@@ -222,12 +148,21 @@ class SceneController(
         rightVel = V3.ZERO
     }
 
-    private fun calibrate(motion: HandMotion, pose: PalmPose?) {
-        if (pose != null && pose.detected) {
+    private fun calibrateMotion(motion: HandMotion) {
+        val pose = motion.latest
+        if (pose != null && pose.detected && motion.hasFiltered) {
             motion.calib.ready = true
-            motion.calib.x0 = pose.x
-            motion.calib.y0 = pose.y
-            motion.calib.s0 = spanOf(pose).coerceAtLeast(0.02f)
+            motion.calib.x0 = motion.filteredX
+            motion.calib.y0 = motion.filteredY
+            motion.calib.area0 = motion.filteredArea.coerceAtLeast(1e-4f)
+            // Гасим накопленную скорость на момент калибровки, чтобы не было сдвига.
+            motion.latest = pose.copy(
+                x = motion.filteredX,
+                y = motion.filteredY,
+                area = motion.filteredArea,
+                vx = 0f,
+                vy = 0f
+            )
         } else {
             motion.calib.ready = false
         }
@@ -269,14 +204,16 @@ class SceneController(
         val safeDt = dt.coerceIn(0.001f, 0.05f)
         sceneTime += safeDt
 
-        // 1. Ориентация и плавная позиция рук из камеры (цель -> SmoothDamp).
-        updateHandFromCamera(-1, cameraLeft, leftMotion, safeDt)
-        updateHandFromCamera(1, cameraRight, rightMotion, safeDt)
+        // 1. Позиция рук из камеры: экстраполяция по скорости маркера + One-Euro.
+        updateHandFromCamera(-1, leftMotion, safeDt)
+        updateHandFromCamera(1, rightMotion, safeDt)
 
         prevLeftPos = leftWorldPos
         prevRightPos = rightWorldPos
-        leftWorldPos = leftMotion.spring.current
-        rightWorldPos = rightMotion.spring.current
+        leftWorldPos = leftMotion.worldPos
+        rightWorldPos = rightMotion.worldPos
+        leftDetected = leftMotion.detected
+        rightDetected = rightMotion.detected
         leftHand.basePos = leftWorldPos
         rightHand.basePos = rightWorldPos
         leftHand.offset = V3.ZERO
@@ -318,25 +255,74 @@ class SceneController(
         physics.step(safeDt, capsules)
     }
 
-    private fun updateHandFromCamera(
-        side: Int,
-        pose: PalmPose?,
-        motion: HandMotion,
-        dt: Float
-    ) {
+    private fun updateHandFromCamera(side: Int, motion: HandMotion, dt: Float) {
+        val pose = motion.latest
         val detected = pose?.detected == true
-        if (side < 0) leftDetected = detected else rightDetected = detected
         if (detected && pose != null) {
-            val chain = chain(side)
-            chain.setPalm(pose.quat)
-            val hand = if (side < 0) leftHand else rightHand
-            hand.setOrientationClamped(pose.quat)
+            if (!motion.wasDetected) {
+                motion.fx.reset()
+                motion.fy.reset()
+                motion.fa.reset()
+                motion.hasFiltered = false
+            }
+            val age = motion.frameAge.coerceAtMost(MAX_EXTRAPOLATION_AGE)
+            val lead = EXTRAPOLATION_LEAD_SEC + age
+            val predX = softFrame(pose.x + pose.vx * lead)
+            val predY = softFrame(pose.y + pose.vy * lead)
+            val predArea = pose.area.coerceAtLeast(1e-5f)
+
+            val fx = motion.fx.update(predX, dt)
+            val fy = motion.fy.update(predY, dt)
+            val fa = motion.fa.update(predArea, dt)
+            motion.filteredX = softFrame(fx)
+            motion.filteredY = softFrame(fy)
+            motion.filteredArea = fa.coerceAtLeast(1e-5f)
+            motion.hasFiltered = true
+            motion.wasDetected = true
+            motion.detected = true
+
+            if (!motion.calib.ready) {
+                motion.calib.ready = true
+                motion.calib.x0 = motion.filteredX
+                motion.calib.y0 = motion.filteredY
+                motion.calib.area0 = motion.filteredArea.coerceAtLeast(1e-4f)
+            }
+            motion.worldPos = mapMarkerToWorld(motion)
+            motion.frameAge = (motion.frameAge + dt).coerceAtMost(MAX_EXTRAPOLATION_AGE + 0.05f)
+        } else {
+            motion.wasDetected = false
+            motion.detected = false
         }
-        val age = sceneTime - motion.targetStamp
-        if (age > 0.12f) motion.cameraVel = V3.ZERO
-        val lead = age.coerceIn(0f, 0.05f)
-        val predicted = motion.targetPos + motion.cameraVel * lead
-        motion.spring.update(predicted, SMOOTH_TIME, dt)
+        if (side < 0) {
+            leftMotion.detected = motion.detected
+        } else {
+            rightMotion.detected = motion.detected
+        }
+    }
+
+    private fun mapMarkerToWorld(motion: HandMotion): V3 {
+        val cal = motion.calib
+        val dx = applyDeadZone(motion.filteredX - cal.x0, deadZone)
+        val dy = applyDeadZone(motion.filteredY - cal.y0, deadZone)
+        // Глубина: sqrt(area / area0) относительно калибровки Recenter.
+        val areaRatio = sqrt(motion.filteredArea / cal.area0.coerceAtLeast(1e-4f))
+        val dzRatio = applyDeadZone(areaRatio - 1f, depthDeadZone)
+
+        val signX = if (invertX) -1f else 1f
+        // Экранная ось Y направлена вниз, мировая — вверх: движение маркера вниз даёт -Y.
+        val signY = if (invertY) 1f else -1f
+        val signZ = if (invertZ) -1f else 1f
+
+        val raw = motion.base + V3(
+            dx * sensX * signX,
+            dy * sensY * signY,
+            dzRatio * sensZ * signZ
+        )
+        return V3(
+            raw.x.coerceIn(-physics.arenaHalfX + 0.18f, physics.arenaHalfX - 0.18f),
+            raw.y.coerceIn(0.28f, 1.75f),
+            raw.z.coerceIn(-physics.arenaHalfZ + 0.18f, physics.arenaHalfZ - 0.18f)
+        )
     }
 
     fun resetRotationCenter(side: Int) {
@@ -489,7 +475,8 @@ class SceneController(
     }
 
     companion object {
-        const val SMOOTH_TIME = 0.045f
+        const val EXTRAPOLATION_LEAD_SEC = 0.035f
+        const val MAX_EXTRAPOLATION_AGE = 0.060f
 
         fun bodyLabel(body: RigidBody?): String = when (body?.shape) {
             is Shape.Sphere -> "мяч"
