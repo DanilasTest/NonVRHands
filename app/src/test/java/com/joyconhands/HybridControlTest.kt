@@ -385,14 +385,18 @@ class HybridControlTest {
     @Test
     fun grabbedCubeStaysOutsideHandResetsAndFallsToFloor() {
         val scene = SceneController()
-        scene.physics.resetDemo()
+        val cube = RigidBody(
+            Shape.Box(0.18f, 0.18f, 0.18f),
+            V3(0f, 1.15f, 0f),
+            mass = 1.4f,
+            restitution = 0.25f
+        )
+        scene.physics.add(cube)
         val input = HandInputState()
         val dt = 1f / 60f
         val neutralRight = pose(0.8f, 0.5f, 0.12f)
         scene.onCameraFrame(HandTrackFrame(pose(0.5f, 0.5f, 0.12f), neutralRight))
         repeat(20) { scene.update(dt, input) }
-        val cube = scene.physics.bodies[1]
-        assertTrue(cube.shape is Shape.Box)
 
         // Ведём правую руку к кубу (0, 1.15, 0) с зажатым ZR: магнитный захват
         // сработает при входе в радиус, а ладонь не растолкает куб заранее.

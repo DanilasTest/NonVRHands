@@ -179,9 +179,22 @@ class HandTrackerState(
         } else if (poses.size >= 2) {
             val p0 = poses[0]
             val p1 = poses[1]
-            val costNormal = distSq(p0, left.pose) + distSq(p1, right.pose)
-            val costSwap = distSq(p0, right.pose) + distSq(p1, left.pose)
+            // Сопоставление с прогнозом позиции по инерции помогает не терять
+            // руку в момент скрещивания, когда кисти оказываются рядом.
+            val lead = 0.06f
+            val lpx = left.pose.x + left.vx * lead
+            val lpy = left.pose.y + left.vy * lead
+            val rpx = right.pose.x + right.vx * lead
+            val rpy = right.pose.y + right.vy * lead
+            fun dPred(p: PalmPose, px: Float, py: Float): Float {
+                val dx = p.x - px
+                val dy = p.y - py
+                return dx * dx + dy * dy
+            }
+            val costNormal = dPred(p0, lpx, lpy) + dPred(p1, rpx, rpy)
+            val costSwap = dPred(p0, rpx, rpy) + dPred(p1, lpx, lpy)
             val bothTracked = left.everTracked && right.everTracked
+            var pendingHold = false
             if (!bothTracked) {
                 preferSwap = costSwap < costNormal
                 swapCandidateFrames = 0
@@ -194,17 +207,23 @@ class HandTrackerState(
                     if (swapCandidateFrames >= swapHysteresisFrames) {
                         preferSwap = wantSwap
                         swapCandidateFrames = 0
+                    } else {
+                        // Пока решение отложено, ведём обе кисти по инерции,
+                        // а не назначаем их заведомо неверной стороне.
+                        pendingHold = true
                     }
                 } else {
                     swapCandidateFrames = 0
                 }
             }
-            if (preferSwap) {
-                rawLeft = p1
-                rawRight = p0
-            } else {
-                rawLeft = p0
-                rawRight = p1
+            if (!pendingHold) {
+                if (preferSwap) {
+                    rawLeft = p1
+                    rawRight = p0
+                } else {
+                    rawLeft = p0
+                    rawRight = p1
+                }
             }
         }
 
