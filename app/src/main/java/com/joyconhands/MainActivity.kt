@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
@@ -99,7 +100,7 @@ data class Quat(val x: Float, val y: Float, val z: Float, val w: Float) {
 }
 
 // ============================================================
-// Геометрия руки (как на скринах 1-3)
+// Геометрия руки
 // ============================================================
 data class Sphere3(val c: V3, val rx: Float, val ry: Float, val rz: Float)
 data class Seg3(val a: V3, val b: V3, val rA: Float, val rB: Float)
@@ -109,7 +110,7 @@ class HandGeo {
     val fingerSegs = ArrayList<Seg3>()
     var cuffA = V3(0f, 0f, 0f)
     var cuffB = V3(0f, 0f, 0f)
-    var cuffR = 0.275f
+    var cuffR = 0.30f
 }
 
 class Hand3D(val isLeft: Boolean) {
@@ -130,28 +131,28 @@ class Hand3D(val isLeft: Boolean) {
         val geo = HandGeo()
         val ts = if (isLeft) 1f else -1f
 
-        // Ладонь: три пересекающихся сферы
-        geo.palmSpheres.add(Sphere3(pos + V3(0f, -0.12f, 0f), 0.428f, 0.378f, 0.42f))
-        geo.palmSpheres.add(Sphere3(pos + V3(0f, -0.35f, 0.01f), 0.347f, 0.223f, 0.31f))
-        geo.palmSpheres.add(Sphere3(pos + V3(ts * 0.27f, -0.18f, 0.08f), 0.215f, 0.265f, 0.25f))
+        // Ладонь (более пухлая)
+        geo.palmSpheres.add(Sphere3(pos + V3(0f, -0.12f, 0f), 0.48f, 0.42f, 0.46f))
+        geo.palmSpheres.add(Sphere3(pos + V3(0f, -0.35f, 0.01f), 0.38f, 0.26f, 0.34f))
+        geo.palmSpheres.add(Sphere3(pos + V3(ts * 0.27f, -0.18f, 0.08f), 0.25f, 0.30f, 0.28f))
 
-        // Манжета
+        // Манжета (как у Микки)
         geo.cuffA = pos + V3(0f, -0.42f, 0f)
-        geo.cuffB = pos + V3(0f, -0.70f, 0f)
-        geo.cuffR = 0.275f
+        geo.cuffB = pos + V3(0f, -0.72f, 0f)
+        geo.cuffR = 0.30f
 
-        // Пальцы: 0=большой, 1=указательный, 2=средний, 3=безымянный, 4=мизинец
-        val baseX = floatArrayOf(ts * 0.39f, ts * 0.26f, ts * 0.09f, ts * -0.09f, ts * -0.26f)
+        val baseX = floatArrayOf(ts * 0.42f, ts * 0.28f, ts * 0.10f, ts * -0.10f, ts * -0.28f)
         val baseY = floatArrayOf(-0.16f, 0.20f, 0.23f, 0.21f, 0.17f)
         val baseZ = floatArrayOf(0.06f, 0f, 0f, 0f, 0f)
         val spread = floatArrayOf(ts * -0.85f, ts * -0.05f, ts * -0.01f, ts * 0.04f, ts * 0.09f)
-        val radius = floatArrayOf(0.098f, 0.092f, 0.097f, 0.091f, 0.083f)
+        // Толстые пальцы
+        val radius = floatArrayOf(0.125f, 0.118f, 0.124f, 0.116f, 0.105f)
         val lengths = arrayOf(
-            floatArrayOf(0.25f, 0.21f, 0.17f),
-            floatArrayOf(0.31f, 0.25f, 0.20f),
-            floatArrayOf(0.34f, 0.27f, 0.21f),
-            floatArrayOf(0.30f, 0.24f, 0.19f),
-            floatArrayOf(0.24f, 0.19f, 0.16f)
+            floatArrayOf(0.27f, 0.23f, 0.19f),
+            floatArrayOf(0.33f, 0.27f, 0.22f),
+            floatArrayOf(0.36f, 0.29f, 0.23f),
+            floatArrayOf(0.32f, 0.26f, 0.21f),
+            floatArrayOf(0.26f, 0.21f, 0.18f)
         )
 
         for (f in 0..4) {
@@ -197,7 +198,7 @@ class Hand3D(val isLeft: Boolean) {
 // ============================================================
 data class P2(val x: Float, val y: Float)
 data class Proj(val x: Float, val y: Float, val z: Float, val s: Float)
-class DrawItem(val depth: Float, val draw: (android.graphics.Canvas) -> Unit)
+class DrawItem(val depth: Float, val draw: (Canvas) -> Unit)
 
 private fun cross2(o: P2, a: P2, b: P2): Float =
     (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
@@ -226,7 +227,7 @@ private fun convexHull(points: List<P2>): List<P2> {
 }
 
 // ============================================================
-// 3D View с рендером на Canvas + чтение Joy-Con + гироскоп телефона
+// 3D View с рендером на Canvas + чтение Joy-Con + гироскоп
 // ============================================================
 class HandView(context: Context) : View(context), SensorEventListener {
 
@@ -235,10 +236,8 @@ class HandView(context: Context) : View(context), SensorEventListener {
     private val leftHand = Hand3D(true)
     private val rightHand = Hand3D(false)
 
-    // Состояния кнопок (индексы пальцев: 0=большой,1=указ,2=сред,3=безым,4=миз)
     private val leftHeld = BooleanArray(5)
     private val rightHeld = BooleanArray(5)
-    // Крестовина через оси (hat switch): up, down, left, right
     private val leftHat = BooleanArray(4)
 
     private var swapXY = false
@@ -246,9 +245,8 @@ class HandView(context: Context) : View(context), SensorEventListener {
     private var rightConnected = false
     private var lastDebug = "нажми кнопку Joy-Con"
 
-    private val deviceSides = HashMap<Int, Int>() // -1 = L, +1 = R
+    private val deviceSides = HashMap<Int, Int>()
 
-    // Гироскоп телефона
     private var sensorManager: SensorManager? = null
     private var rotationSensor: Sensor? = null
     private var rawQuat = Quat.ID
@@ -257,18 +255,15 @@ class HandView(context: Context) : View(context), SensorEventListener {
     private var hasGyro = false
     private var camQuat = Quat.ID
 
-    // Ручной поворот пальцем
     private var touchYaw = 0f
     private var touchPitch = 0f
     private var dragging = false
     private var lastTouchX = 0f
     private var lastTouchY = 0f
 
-    // Кнопки интерфейса
     private val resetRect = RectF()
     private val swapRect = RectF()
 
-    // Камера
     private var camPos = V3(0f, 0.02f, 4.5f)
     private var camRight = V3(1f, 0f, 0f)
     private var camUp = V3(0f, 1f, 0f)
@@ -277,19 +272,17 @@ class HandView(context: Context) : View(context), SensorEventListener {
     private var cx = 500f
     private var cy = 300f
 
-    // Цикл
     private var running = false
     private var lastFrameNanos = 0L
     private var frameCounter = 0
 
-    // Цвета
-    private val COL_BG = Color.rgb(37, 43, 52)
-    private val COL_OUTLINE = Color.rgb(8, 33, 74)
-    private val COL_FILL_TOP = Color.rgb(226, 247, 255)
-    private val COL_FILL_BOTTOM = Color.rgb(158, 211, 255)
-    private val COL_HOLE = Color.rgb(18, 58, 107)
+    // Белые мультяшные цвета (как у Микки)
+    private val COL_BG = Color.rgb(30, 34, 42)
+    private val COL_OUTLINE = Color.BLACK
+    private val COL_FILL_TOP = Color.WHITE
+    private val COL_FILL_BOTTOM = Color.rgb(235, 235, 235)
+    private val COL_HOLE = Color.BLACK
 
-    // Кисти
     private val pFill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pOutline = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pGlow = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -318,11 +311,11 @@ class HandView(context: Context) : View(context), SensorEventListener {
 
         pGlow.style = Paint.Style.STROKE
         pGlow.strokeCap = Paint.Cap.ROUND
-        pGlow.color = Color.argb(48, 77, 166, 255)
+        pGlow.color = Color.argb(35, 255, 255, 255)
 
         pHighlight.style = Paint.Style.STROKE
         pHighlight.strokeCap = Paint.Cap.ROUND
-        pHighlight.color = Color.argb(145, 255, 255, 255)
+        pHighlight.color = Color.argb(180, 255, 255, 255)
 
         pOvalFill.style = Paint.Style.FILL
         pOvalFill.color = COL_FILL_TOP
@@ -333,27 +326,24 @@ class HandView(context: Context) : View(context), SensorEventListener {
         pHole.style = Paint.Style.FILL
         pHole.color = COL_HOLE
 
-        pText.color = Color.rgb(216, 240, 255)
+        pText.color = Color.WHITE
         pText.textSize = 11f * density
 
-        pTextSmall.color = Color.rgb(142, 183, 219)
+        pTextSmall.color = Color.LTGRAY
         pTextSmall.textSize = 9.5f * density
 
-        pHudBg.color = Color.argb(205, 8, 14, 24)
+        pHudBg.color = Color.argb(210, 10, 12, 18)
 
-        pBtnFill.color = Color.argb(220, 25, 55, 95)
+        pBtnFill.color = Color.argb(220, 45, 45, 55)
         pBtnStroke.style = Paint.Style.STROKE
-        pBtnStroke.color = Color.argb(220, 110, 190, 255)
+        pBtnStroke.color = Color.WHITE
         pBtnStroke.strokeWidth = 1.5f * density
 
-        pBtnText.color = Color.rgb(216, 240, 255)
+        pBtnText.color = Color.WHITE
         pBtnText.textAlign = Paint.Align.CENTER
         pBtnText.textSize = 9.5f * density
     }
 
-    // ------------------------------------------------------------
-    // Запуск / остановка
-    // ------------------------------------------------------------
     fun start() {
         if (running) return
         running = true
@@ -397,9 +387,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         }
     }
 
-    // ------------------------------------------------------------
-    // Сенсор
-    // ------------------------------------------------------------
     override fun onSensorChanged(event: SensorEvent) {
         val v = event.values
         if (v.size >= 3) {
@@ -415,12 +402,8 @@ class HandView(context: Context) : View(context), SensorEventListener {
         }
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
-    }
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    // ------------------------------------------------------------
-    // Обновление состояния
-    // ------------------------------------------------------------
     private fun updateState(dt: Float) {
         frameCounter++
         if (frameCounter % 45 == 0) refreshDevices()
@@ -464,8 +447,7 @@ class HandView(context: Context) : View(context), SensorEventListener {
                 val side = detectSide(id, dev)
                 if (side < 0) foundL = true else foundR = true
             }
-        } catch (_: Throwable) {
-        }
+        } catch (_: Throwable) {}
         leftConnected = foundL
         rightConnected = foundR
     }
@@ -482,9 +464,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         return side
     }
 
-    // ------------------------------------------------------------
-    // Ввод с Joy-Con: кнопки и крестовина
-    // ------------------------------------------------------------
     fun handleKeyEvent(event: KeyEvent): Boolean {
         val action = event.action
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false
@@ -590,9 +569,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         return -1
     }
 
-    // ------------------------------------------------------------
-    // Сенсор экрана: кнопки + вращение пальцем
-    // ------------------------------------------------------------
     private fun updateButtons(w: Float) {
         val d = density
         val btnH = 34f * d
@@ -665,9 +641,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         leftHat.fill(false)
     }
 
-    // ------------------------------------------------------------
-    // Проекция 3D -> 2D
-    // ------------------------------------------------------------
     private fun project(p: V3): Proj? {
         val dx = p.x - camPos.x
         val dy = p.y - camPos.y
@@ -683,9 +656,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         return Proj(cx + x * s, cy - y * s, z, s)
     }
 
-    // ------------------------------------------------------------
-    // Рендер
-    // ------------------------------------------------------------
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
@@ -699,8 +669,8 @@ class HandView(context: Context) : View(context), SensorEventListener {
         val fov = Math.toRadians(52.0).toFloat()
         val halfTan = tan(fov / 2f)
 
-        val needW = 2.65f
-        val needH = 2.15f
+        val needW = 2.75f
+        val needH = 2.25f
         val dist = max(needH / (2f * halfTan), needW / (2f * halfTan * aspect)) * 1.18f
 
         val center = V3(0f, 0.02f, 0f)
@@ -720,7 +690,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
         collectHandItems(items, rightHand.buildGeo())
         items.sortByDescending { it.depth }
 
-        val outlinePx = 3.1f * density
         for (item in items) {
             item.draw(canvas)
         }
@@ -732,10 +701,9 @@ class HandView(context: Context) : View(context), SensorEventListener {
 
     private fun drawGrid(canvas: Canvas) {
         pGrid.style = Paint.Style.STROKE
-        pGrid.color = Color.argb(85, 95, 140, 185)
+        pGrid.color = Color.argb(75, 95, 140, 185)
         pGrid.strokeWidth = 1.2f * density
 
-        // Задняя стена
         val zWall = -2.2f
         for (i in -6..6) {
             val x = i * 0.8f
@@ -746,7 +714,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
             drawLine3D(canvas, V3(-5.0f, y, zWall), V3(5.0f, y, zWall))
         }
 
-        // Пол
         val yFloor = -1.4f
         for (i in -6..6) {
             val x = i * 0.8f
@@ -765,7 +732,7 @@ class HandView(context: Context) : View(context), SensorEventListener {
     }
 
     private fun collectHandItems(items: ArrayList<DrawItem>, geo: HandGeo) {
-        val outlinePx = 3.1f * density
+        val outlinePx = 4.2f * density
 
         // Манжета
         val cuffA = project(geo.cuffA)
@@ -777,7 +744,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
             items.add(DrawItem(depth) { c ->
                 drawCapsule(c, cuffA.x, cuffA.y, cuffB.x, cuffB.y, rPx, outlinePx)
 
-                // Ободок манжеты
                 val rimX = cuffB.x
                 val rimY = cuffB.y - rPx * 0.14f
                 val rimRx = rPx * 0.86f
@@ -788,7 +754,6 @@ class HandView(context: Context) : View(context), SensorEventListener {
                 pOvalOutline.strokeWidth = outlinePx * 1.1f
                 c.drawOval(rimRect, pOvalOutline)
 
-                // Тёмное отверстие (как на 3 скрине)
                 val holeRx = rPx * 0.52f
                 val holeRy = rPx * 0.19f
                 val holeRect = RectF(rimX - holeRx, rimY - holeRy, rimX + holeRx, rimY + holeRy)
@@ -796,7 +761,7 @@ class HandView(context: Context) : View(context), SensorEventListener {
             })
         }
 
-        // Ладонь (выпуклая оболочка из спроецированных сфер)
+        // Ладонь
         val hullPts = ArrayList<P2>()
         var avgZ = 0f
         var count = 0
