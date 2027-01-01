@@ -58,6 +58,8 @@ jobs:
               except Exception:
                   pass
           PY
+            TAIL=$(tail -n 30 test.log | tr '\n' '|' | cut -c1-3500)
+            echo "::error title=Gradle test output::${TAIL}"
             exit $EXIT_CODE
           fi
 

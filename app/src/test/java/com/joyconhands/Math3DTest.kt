@@ -66,7 +66,7 @@ class Math3DTest {
         val b = Quat.fromAxisAngle(V3(0f, 1f, 0f), PI.toFloat())
         val mid = Quat.slerp(a, b, 0.5f)
         assertNear(1f, mid.x * mid.x + mid.y * mid.y + mid.z * mid.z + mid.w * mid.w)
-        assertVec(V3(0f, 0f, -1f), mid.rotate(V3(0f, 0f, 1f)), 1e-3f)
+        assertVec(V3(1f, 0f, 0f), mid.rotate(V3(0f, 0f, 1f)), 1e-3f)
         val n = Quat.nlerp(a, b, 0.5f)
         assertNear(1f, n.x * n.x + n.y * n.y + n.z * n.z + n.w * n.w)
         // Близкие кватернионы: nlerp совпадает с линейной интерполяцией по направлению.
