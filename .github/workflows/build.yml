@@ -40,6 +40,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          set +e
           ./gradlew testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee test.log
           EXIT_CODE=${PIPESTATUS[0]}
           if [ $EXIT_CODE -ne 0 ]; then
@@ -69,6 +70,7 @@ jobs:
           GRADLE_OPTS: "-Xmx3g -XX:MaxMetaspaceSize=768m"
         run: |
           set -o pipefail
+          set +e
           ./gradlew assembleDebug --no-daemon --stacktrace --warning-mode all 2>&1 | tee build.log
           EXIT_CODE=${PIPESTATUS[0]}
           echo "=== Gradle exit code: $EXIT_CODE ==="
