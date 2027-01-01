@@ -145,6 +145,14 @@ class HandTrackerState(
         var everTracked = false
         var rejectedFrames = 0
         var wasLost = false
+        var forceSnap = false
+        // Сырая траектория для nearest-neighbor и прогноза при скрещивании.
+        var hasLastRaw = false
+        var lastRawX = 0f
+        var lastRawY = 0f
+        var rawVx = 0f
+        var rawVy = 0f
+        var lastRawTime = 0f
     }
 
     private val left = SideState(0.25f, 0.5f, 0.5f)
@@ -167,32 +175,22 @@ class HandTrackerState(
 
         if (poses.size == 1) {
             val p = poses[0]
-            val dL = distSq(p, left.pose)
-            val dR = distSq(p, right.pose)
+            val dL = distToSide(p, left, timestampSec)
+            val dR = distToSide(p, right, timestampSec)
             when {
                 left.everTracked && right.everTracked -> if (dL <= dR) rawLeft = p else rawRight = p
-                left.everTracked -> if (dL < 0.5f || p.x < 0.5f) rawLeft = p else rawRight = p
-                right.everTracked -> if (dR < 0.5f || p.x >= 0.5f) rawRight = p else rawLeft = p
+                left.everTracked -> if (dL < 0.25f || p.x < 0.5f) rawLeft = p else rawRight = p
+                right.everTracked -> if (dR < 0.25f || p.x >= 0.5f) rawRight = p else rawLeft = p
                 p.x < 0.5f -> rawLeft = p
                 else -> rawRight = p
             }
         } else if (poses.size >= 2) {
             val p0 = poses[0]
             val p1 = poses[1]
-            // Сопоставление с прогнозом позиции по инерции помогает не терять
-            // руку в момент скрещивания, когда кисти оказываются рядом.
-            val lead = 0.06f
-            val lpx = left.pose.x + left.vx * lead
-            val lpy = left.pose.y + left.vy * lead
-            val rpx = right.pose.x + right.vx * lead
-            val rpy = right.pose.y + right.vy * lead
-            fun dPred(p: PalmPose, px: Float, py: Float): Float {
-                val dx = p.x - px
-                val dy = p.y - py
-                return dx * dx + dy * dy
-            }
-            val costNormal = dPred(p0, lpx, lpy) + dPred(p1, rpx, rpy)
-            val costSwap = dPred(p0, rpx, rpy) + dPred(p1, lpx, lpy)
+            // Nearest-neighbor по прогнозу сырой позиции с учётом скорости:
+            // при скрещивании кисти не путаются местами.
+            val costNormal = distToSide(p0, left, timestampSec) + distToSide(p1, right, timestampSec)
+            val costSwap = distToSide(p0, right, timestampSec) + distToSide(p1, left, timestampSec)
             val bothTracked = left.everTracked && right.everTracked
             var pendingHold = false
             if (!bothTracked) {
@@ -207,34 +205,36 @@ class HandTrackerState(
                     if (swapCandidateFrames >= swapHysteresisFrames) {
                         preferSwap = wantSwap
                         swapCandidateFrames = 0
+                        left.forceSnap = true
+                        right.forceSnap = true
                     } else {
-                        // Пока решение отложено, ведём обе кисти по инерции,
-                        // а не назначаем их заведомо неверной стороне.
                         pendingHold = true
                     }
                 } else {
                     swapCandidateFrames = 0
                 }
             }
-            if (!pendingHold) {
-                if (preferSwap) {
-                    rawLeft = p1
-                    rawRight = p0
-                } else {
-                    rawLeft = p0
-                    rawRight = p1
-                }
+            if (pendingHold) {
+                // Короткая задержка перед сменой соответствия: ведём кисти по
+                // инерции, не назначая их заведомо неверной стороне.
+                left.forceSnap = true
+                right.forceSnap = true
+            } else if (preferSwap) {
+                rawLeft = p1
+                rawRight = p0
+            } else {
+                rawLeft = p0
+                rawRight = p1
             }
         }
 
         // Проверка выброса по допустимой скорости за кадр.
-        val maxJump = max(maxJumpFloor, maxSpeedPerSec * rawDt)
-        rawLeft = rejectOutlier(rawLeft, left, maxJump)
-        rawRight = rejectOutlier(rawRight, right, maxJump)
+        rawLeft = rejectOutlier(rawLeft, left, timestampSec)
+        rawRight = rejectOutlier(rawRight, right, timestampSec)
 
         val holdDt = rawDt.coerceAtMost(0.5f)
-        left.pose = smoothSide(left, rawLeft, dt, holdDt)
-        right.pose = smoothSide(right, rawRight, dt, holdDt)
+        left.pose = smoothSide(left, rawLeft, dt, holdDt, timestampSec)
+        right.pose = smoothSide(right, rawRight, dt, holdDt, timestampSec)
         frame = HandTrackFrame(left.pose, right.pose, timestampSec)
         return frame
     }
@@ -245,13 +245,29 @@ class HandTrackerState(
         return dx * dx + dy * dy
     }
 
-    private fun rejectOutlier(raw: PalmPose?, side: SideState, maxJump: Float): PalmPose? {
+    private fun distToSide(p: PalmPose, side: SideState, now: Float): Float {
+        if (side.hasLastRaw) {
+            val elapsed = (now - side.lastRawTime).coerceIn(0f, 0.25f)
+            val px = side.lastRawX + side.rawVx * elapsed
+            val py = side.lastRawY + side.rawVy * elapsed
+            val dx = p.x - px
+            val dy = p.y - py
+            return dx * dx + dy * dy
+        }
+        return distSq(p, side.pose)
+    }
+
+    private fun rejectOutlier(raw: PalmPose?, side: SideState, now: Float): PalmPose? {
         if (raw == null) return null
-        if (!side.everTracked || side.rejectedFrames >= 3) {
+        if (!side.everTracked || !side.hasLastRaw || side.rejectedFrames >= 3) {
             side.rejectedFrames = 0
             return raw
         }
-        val jump = hypot(raw.x - side.pose.x, raw.y - side.pose.y)
+        val elapsed = (now - side.lastRawTime).coerceIn(0.005f, 0.25f)
+        val px = side.lastRawX + side.rawVx * elapsed
+        val py = side.lastRawY + side.rawVy * elapsed
+        val jump = hypot(raw.x - px, raw.y - py)
+        val maxJump = max(maxJumpFloor, maxSpeedPerSec * elapsed)
         if (jump > maxJump) {
             side.rejectedFrames++
             return null
@@ -260,13 +276,32 @@ class HandTrackerState(
         return raw
     }
 
-    private fun smoothSide(side: SideState, raw: PalmPose?, dt: Float, holdDt: Float): PalmPose {
+    private fun recordRaw(side: SideState, raw: PalmPose, now: Float) {
+        if (side.hasLastRaw) {
+            val elapsed = (now - side.lastRawTime).coerceIn(0.005f, 0.25f)
+            val nvx = ((raw.x - side.lastRawX) / elapsed).coerceIn(-3f, 3f)
+            val nvy = ((raw.y - side.lastRawY) / elapsed).coerceIn(-3f, 3f)
+            side.rawVx += (nvx - side.rawVx) * 0.65f
+            side.rawVy += (nvy - side.rawVy) * 0.65f
+        } else {
+            side.rawVx = 0f
+            side.rawVy = 0f
+        }
+        side.lastRawX = raw.x
+        side.lastRawY = raw.y
+        side.lastRawTime = now
+        side.hasLastRaw = true
+    }
+
+    private fun smoothSide(side: SideState, raw: PalmPose?, dt: Float, holdDt: Float, now: Float): PalmPose {
         val prev = side.pose
         if (raw != null) {
-            if (!prev.detected || side.wasLost) {
+            recordRaw(side, raw, now)
+            if (!prev.detected || side.wasLost || side.forceSnap) {
                 side.fx.reset(); side.fy.reset(); side.fz.reset(); side.fSpan.reset()
                 side.vx = 0f; side.vy = 0f
                 side.wasLost = false
+                side.forceSnap = false
             }
             val spanIn = spanOf(raw)
             val sx = softClamp(side.fx.update(raw.x, dt))
@@ -327,11 +362,12 @@ class HandTrackerState(
         right.fx.reset(); right.fy.reset(); right.fz.reset(); right.fSpan.reset()
         left.pose = PalmPose(0.25f, 0.5f, 0.5f, Quat.ID, false)
         right.pose = PalmPose(0.75f, 0.5f, 0.5f, Quat.ID, false)
-        left.vx = 0f; left.vy = 0f; left.holdElapsed = 0f
-        right.vx = 0f; right.vy = 0f; right.holdElapsed = 0f
-        left.everTracked = false; right.everTracked = false
-        left.wasLost = false; right.wasLost = false
-        left.rejectedFrames = 0; right.rejectedFrames = 0
+        for (s in listOf(left, right)) {
+            s.vx = 0f; s.vy = 0f; s.holdElapsed = 0f
+            s.everTracked = false; s.wasLost = false; s.forceSnap = false
+            s.rejectedFrames = 0; s.hasLastRaw = false
+            s.rawVx = 0f; s.rawVy = 0f
+        }
         lastTimestamp = 0f
         swapCandidateFrames = 0
         preferSwap = false

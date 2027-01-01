@@ -416,6 +416,7 @@ class HybridControlTest {
        assertEquals(0f, cube.pos.x, 1e-4f)
         assertEquals(1.15f, cube.pos.y, 1e-4f)
         assertNull(scene.heldBody(1))
+        input.press(1, InputButton.ZR, false)
 
         // Уводим руки и даём кубу упасть на пол сетки (y = 0).
         scene.onCameraFrame(HandTrackFrame(pose(0.5f, 0.5f, 0.12f), neutralRight))
