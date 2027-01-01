@@ -68,6 +68,29 @@ object MarkerColorConfig {
 
 enum class MarkerColor { CYAN, RED }
 
+/** Источник位置/жеста руки. */
+enum class HandSource {
+    MARKER,    // HSV-маркеры (точная позиция, глубина)
+    MEDIAPIPE, // MediaPipe hand landmarks (жесты, присутствие)
+    JOY_CON    // Joy-Con IMU (ориентация, когда рука в пределах)
+}
+
+/** Результат детекции руки через MediaPipe. */
+data class MediaPipeHandResult(
+    val source: HandSource = HandSource.MEDIAPIPE,
+    val handedness: String = "unknown", // "left" or "right"
+    val gesture: String = "none",       // "open", "closed", "pointing", "fist", etc.
+    val confidence: Float = 1.0f,
+    val hasHand: Boolean = false,
+    val palmX: Float = 0f,              // нормализованный центр ладони (0..1)
+    val palmY: Float = 0f,
+    val palmZ: Float = 0f,              // предполагаемая глубина от markers
+    val fingersExtended: Int = 0,       // сколько пальцев Raised
+    val pinchStrength: Float = 0f,      // сила пince (0..1)
+    val wristX: Float = 0f,             // wrist в normalized coords
+    val wristY: Float = 0f
+)
+
 data class Hsv(val h: Float, val s: Float, val v: Float)
 
 /** Сырые данные найденного маркера (до alpha-beta фильтрации). */
@@ -563,9 +586,72 @@ class MarkerDetector {
 }
 
 
-// ------------------------------------------------------------
-// Независимый alpha-beta трекер одного цвета
-// ------------------------------------------------------------
+/** Fusion of MediaPipe hand state + HSV marker position + Joy-Con input. */
+class HandFusion(
+    val markerPose: MarkerPose,       // от HSV-маркеров (primary position)
+    val mediaPipe: MediaPipeHandResult, // от MediaPipe (gesture/hand state)
+    val joyConInput: HandInputState   // от Joy-Con (finger curl, rotation)
+) {
+    /** Приоритет источников позиции: MARKER > MEDIAPIPE > JOY_CON */
+    fun getEffectiveX(): Float = when {
+        markerPose.detected && markerPose.area >= 1e-4f -> markerPose.x
+        mediaPipe.hasHand && mediaPipe.confidence > 0.5f -> mediaPipe.palmX
+        else -> 0.5f // fallback
+    }
+
+    fun getEffectiveY(): Float = when {
+        markerPose.detected && markerPose.area >= 1e-4f -> markerPose.y
+        mediaPipe.hasHand && mediaPipe.confidence > 0.5f -> mediaPipe.palmY
+        else -> 0.5f
+    }
+
+    fun getEffectiveArea(): Float = markerPose.area
+
+    /** Глубина от area markers: sqrt(area/area0) */
+    fun getEffectiveZ(area0: Float = 0.01f): Float {
+        val areaRatio = sqrt(coerceAtLeast(markerPose.area / area0, 1e-4f))
+        return (areaRatio - 1f).coerceIn(-1f, 1f)
+    }
+
+    /** Есть лиGesture "grab" от MediaPipe или Joy-Con */
+    fun getGrabIntensity(): Float {
+        // Priority: MediaPipe gesture > Joy-Con trigger
+        val mpGrab = when (mediaPipe.gesture) {
+            "closed", "fist" -> 1.0f
+            "pointing" -> 0.7f
+            else -> 0f
+        }
+        val jcGrab = joyConInput.triggerHeld(0.toInt()) + joyConInput.triggerHeld(1.toInt()) // обе руки
+        return maxOf(mpGrab, jcGrab.coerceIn(0f, 1f))
+    }
+
+    /** Есть ли "pointing" gesture */
+    fun isPointing(): Boolean {
+        return mediaPipe.gesture == "pointing" || 
+               (joyConInput.isFingerExtended(0) && !joyConInput.isFingerExtended(1)) // упрощенная проверка
+    }
+
+    /** Кол-во raised пальцев */
+    fun getExtendedFingers(): Int {
+        return mediaPipe.fingersExtended
+    }
+
+    /** Есть ли рука в поле зрения */
+    fun isHandDetected(): Boolean = markerPose.detected || mediaPipe.hasHand
+}
+
+/** Объединенный стейт руки для SceneController. */
+data class HandTrackingState(
+    val x: Float = 0.5f,
+    val y: Float = 0.5f,
+    val area: Float = 0.01f,
+    val z: Float = 0f,
+    val source: HandSource = HandSource.MARKER,
+    val gesture: String = "none",
+  val confidence: Float = 1.0f,
+    val detected: Boolean = true,
+    val rawMediaPipe: MediaPipeHandResult? = null
+)
 class ColorMarkerTracker(
     val color: MarkerColor,
     var alphaPos: Float = 0.62f,

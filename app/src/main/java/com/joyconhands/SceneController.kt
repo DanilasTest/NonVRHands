@@ -3,6 +3,10 @@ package com.joyconhands
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.sqrt
+import com.joyconhands.HandSource
+import com.joyconhands.MediaPipeHandResult
+import com.joyconhands.HandFusion
+import com.joyconhands.HandTrackingState
 
 /**
  * Сцена гибридного управления:
@@ -46,6 +50,39 @@ class SceneController(
     var invertX = false
     var invertY = false
     var invertZ = false
+
+    /** Источник位ции руки на текущий момент. */
+    var handSource: HandSource = HandSource.MARKER
+
+    /** Текущий стейт руки с fusión результатами. */
+    var handTrackingState: HandTrackingState = HandTrackingState()
+
+    /** Новый кадр с данными от MarkerTrackingPipeline и опционально MediaPipe. */
+    fun onCameraFrame(frame: HandTrackFrame, mediaPipe: MediaPipeHandResult? = null) {
+        leftMotion.latest = frame.left
+        leftMotion.frameAge = 0f
+        rightMotion.latest = frame.right
+        rightMotion.frameAge = 0f
+
+        // Fuse MediaPipe hand state with HSV marker position
+        val fusion = HandFusion(
+            markerPose = frame.left,
+            mediaPipe = mediaPipe ?: MediaPipeHandResult(),
+            joyConInput = inputState
+        )
+        handTrackingState = HandTrackingState(
+            x = fusion.getEffectiveX(),
+            y = fusion.getEffectiveY(),
+            area = fusion.getEffectiveArea(),
+            z = fusion.getEffectiveZ(),
+            source = fusion.handSource,
+            gesture = fusion.mediaPipe.gesture,
+            confidence = fusion.mediaPipe.confidence,
+            detected = fusion.isHandDetected(),
+            rawMediaPipe = fusion.mediaPipe
+        )
+        handSource = fusion.handSource
+    }
 
     private class Calibration {
         var ready = false
