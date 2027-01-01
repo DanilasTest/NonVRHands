@@ -1,0 +1,18 @@
+{
+  "$schema": "https://opencode.ai",
+  "model": "zai-free/glm-4.7-flash",
+  "provider": {
+    "zai-free": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Z.ai Free Flash",
+      "options": {
+        "baseURL": "https://api.z.ai/api/paas/v4",
+        "apiKey": "{env:ZAI_API_KEY}"
+      },
+      "models": {
+        "glm-4.7-flash": { "name": "GLM-4.7-Flash (Free)" },
+        "glm-4.5-flash": { "name": "GLM-4.5-Flash (Free)" }
+      }
+    }
+  }
+}
