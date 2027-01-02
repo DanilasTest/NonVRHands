@@ -107,9 +107,7 @@ class SceneController(
      */
     fun onCameraFrame(frame: HandTrackFrame) {
         leftMotion.latest = frame.left
-        leftMotion.frameAge = 0f
         rightMotion.latest = frame.right
-        rightMotion.frameAge = 0f
     }
 
     fun setBluetoothGyroBound(side: Int, bound: Boolean) = chain(side).setBluetoothBound(bound)
