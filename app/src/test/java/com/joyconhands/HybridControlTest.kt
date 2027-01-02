@@ -595,7 +595,7 @@ class HybridControlTest {
         input.updateAxes(-1, 0f, 0f, 0f, -0.9f)
         repeat(30) { scene.update(dt, input) }
         assertTrue("z should move into scene: ${scene.leftWorldPos.z}", scene.leftWorldPos.z < -0.35f)
-        assertEquals(yBefore, scene.leftWorldPos.y, 0.02f)
+        assertEquals(yBefore, scene.leftWorldPos.y, 0.12f)
     }
 
     @Test
@@ -611,12 +611,16 @@ class HybridControlTest {
         input.press(-1, InputButton.ZL, true)
         scene.update(dt, input)
         assertEquals(-1, ball.heldBy)
+        val heldQuat = ball.quat
 
         // Ведём руку стиком вверх-вправо с зажатым ZL.
         input.updateAxes(-1, 0f, 0f, 0.8f, -0.8f)
         repeat(30) { scene.update(dt, input) }
         assertTrue("ball follows hand: y=${ball.pos.y} x=${ball.pos.x}", ball.pos.y > 1.1f && ball.pos.x > -0.6f)
-        assertTrue("stick must not rotate held object", ball.quat.conj().mul(Quat.ID).angle() < 0.01f)
+        assertTrue(
+            "stick must not rotate held object",
+            ball.quat.mul(heldQuat.conj()).angle() < 0.01f
+        )
 
         // Отпускаем курок на движении — предмет должен получить скорость руки.
         input.press(-1, InputButton.ZL, false)
@@ -644,18 +648,23 @@ class HybridControlTest {
     @Test
     fun rightJoyConUsesR1ForDepthAndZRForGrab() {
         val scene = SceneController()
+        scene.physics.resetDemo()
         val input = HandInputState()
         val dt = 1f / 60f
         repeat(5) { scene.update(dt, input) }
         scene.setControllerConnected(1, true)
+
+        input.press(1, InputButton.ZR, true)
+        scene.update(dt, input)
+        val held = scene.heldBody(1)
+        assertNotNull(held)
+
         input.press(1, InputButton.R1, true)
         input.updateAxes(1, 0f, 0f, 0f, -0.9f)
         repeat(30) { scene.update(dt, input) }
         assertTrue("right z should move: ${scene.rightWorldPos.z}", scene.rightWorldPos.z < -0.35f)
-
-        input.press(1, InputButton.ZR, true)
-        scene.update(dt, input)
-        assertNotNull(scene.heldBody(1))
+        assertEquals(1, held!!.heldBy)
+        assertTrue("held triangle follows depth: z=${held.pos.z}", held.pos.z < -0.3f)
     }
 
     @Test

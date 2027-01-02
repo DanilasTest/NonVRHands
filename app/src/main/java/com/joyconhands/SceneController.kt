@@ -311,10 +311,14 @@ class SceneController(
         capsules.clear()
         // Пока курок захвата удерживается, ладонь не расталкивает предметы —
         // иначе она отбрасывала бы цель до срабатывания магнитного захвата.
-        if (leftDetected && !input.triggerHeld(-1)) {
+        // В ручном режиме неподвижная рука тоже не толкает: иначе стартовая
+        // позиция Joy-Con-руки расталкивала бы предметы ещё до захвата.
+        val leftPush = !leftMotion.manualMode || leftMotion.manualVel.lenSq() > 0.02f
+        val rightPush = !rightMotion.manualMode || rightMotion.manualVel.lenSq() > 0.02f
+        if (leftDetected && leftPush && !input.triggerHeld(-1)) {
             capsules.addAll(leftHand.collisionCapsules(gloveScale, leftVel))
         }
-        if (rightDetected && !input.triggerHeld(1)) {
+        if (rightDetected && rightPush && !input.triggerHeld(1)) {
             capsules.addAll(rightHand.collisionCapsules(gloveScale, rightVel))
         }
         physics.step(safeDt, capsules)
