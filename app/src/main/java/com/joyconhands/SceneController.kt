@@ -475,7 +475,7 @@ class SceneController(
     }
 
     companion object {
-        const val EXTRAPOLATION_LEAD_SEC = 0.035f
+        const val EXTRAPOLATION_LEAD_SEC = 0.045f
         const val MAX_EXTRAPOLATION_AGE = 0.060f
 
         fun bodyLabel(body: RigidBody?): String = when (body?.shape) {
