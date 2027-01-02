@@ -521,7 +521,7 @@ class MarkerDetector {
             if (area < MarkerColorConfig.MIN_AREA_FRAC || area > MarkerColorConfig.MAX_AREA_FRAC) continue
             val bboxW = bwPx / w.toFloat()
             val bboxH = bhPx / h.toFloat()
-            val aspect = bwPx / bhPx.coerceAtLeast(1e-4f)
+            val aspect = bwPx.toFloat() / bhPx.toFloat()
             if (aspect < MarkerColorConfig.MIN_ASPECT || aspect > MarkerColorConfig.MAX_ASPECT) continue
             val fill = count / (bwPx * bhPx).toFloat()
             if (fill < MarkerColorConfig.MIN_FILL) continue
