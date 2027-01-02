@@ -35,7 +35,7 @@ class SceneController(
         private set
 
     /** Мягкий магнитный радиус захвата предмета курсором руки. */
-    var grabRadius = 0.9f
+    var grabRadius = 1.05f
 
     // Параметры отображения камеры в мир (настраиваемые, отображаются в отчёте).
     var sensX = 4.0f
@@ -69,6 +69,8 @@ class SceneController(
         var wasDetected = false
         var detected = false
         var worldPos = base
+        var manualMode = false
+        var manualVel = V3.ZERO
     }
 
     private val leftMotion = HandMotion(leftHand.basePos)
@@ -89,10 +91,14 @@ class SceneController(
         var lastSource = RotationSource.PALM_FALLBACK
         /** Точка контакта на грани/поверхности предмета в локальных осях тела. */
         var contactOffsetLocal = V3.ZERO
+        /** Сглаженная скорость руки для броска при отпускании. */
+        var followVel = V3.ZERO
+        var lastCursor = V3.ZERO
     }
 
     private val leftHold = HoldState()
     private val rightHold = HoldState()
+    private val controllerConnected = BooleanArray(2)
 
     private val capsules = ArrayList<HandCapsule>(28)
 
@@ -118,6 +124,61 @@ class SceneController(
 
     private fun chain(side: Int): SideRotationChain = if (side < 0) leftChain else rightChain
 
+    private fun motion(side: Int): HandMotion = if (side < 0) leftMotion else rightMotion
+
+    /**
+     * Подключение Joy-Con переводит соответствующую руку в ручной режим:
+     * камера перестаёт перезаписывать её позицию, рука управляется стиком.
+     */
+    fun setControllerConnected(side: Int, connected: Boolean) {
+        val index = if (side < 0) 0 else 1
+        if (controllerConnected[index] == connected) return
+        controllerConnected[index] = connected
+        val m = motion(side)
+        m.manualVel = V3.ZERO
+        if (connected) {
+            m.manualMode = true
+            m.worldPos = clampHand(m.base)
+            m.detected = false
+        } else {
+            m.manualMode = false
+        }
+    }
+
+    private fun clampHand(pos: V3): V3 = V3(
+        pos.x.coerceIn(-physics.arenaHalfX + 0.18f, physics.arenaHalfX - 0.18f),
+        pos.y.coerceIn(0.28f, 1.75f),
+        pos.z.coerceIn(-physics.arenaHalfZ + 0.18f, physics.arenaHalfZ - 0.18f)
+    )
+
+    private fun applyStickMove(side: Int, motion: HandMotion, input: HandInputState, dt: Float) {
+        val shoulder = input.isButtonPressed(side, if (side < 0) InputButton.L1 else InputButton.R1)
+        val rawX = input.stickX(side)
+        // Физический стик вверх даёт отрицательный Y; переводим в мировое +Y.
+        val rawUp = -input.stickY(side)
+        val mag = sqrt(rawX * rawX + rawUp * rawUp)
+        if (mag >= MANUAL_STICK_DEADZONE) {
+            motion.manualMode = true
+            val magnitude = ((mag - MANUAL_STICK_DEADZONE) / (1f - MANUAL_STICK_DEADZONE))
+                .coerceIn(0f, 1f)
+            val curved = magnitude * magnitude
+            val dirX = rawX / mag
+            val dirUp = rawUp / mag
+            val moveX = dirX * curved * MANUAL_MOVE_SPEED
+            val moveY = if (shoulder) 0f else dirUp * curved * MANUAL_MOVE_SPEED
+            val moveZ = if (shoulder) -dirUp * curved * MANUAL_DEPTH_SPEED else 0f
+            val desired = V3(moveX, moveY, moveZ)
+            val k = (1f - exp(-22f * dt)).coerceIn(0f, 1f)
+            motion.manualVel = V3.lerp(motion.manualVel, desired, k)
+        } else {
+            val k = (1f - exp(-30f * dt)).coerceIn(0f, 1f)
+            motion.manualVel = V3.lerp(motion.manualVel, V3.ZERO, k)
+        }
+        if (motion.manualVel.lenSq() > 1e-6f) {
+            motion.worldPos = clampHand(motion.worldPos + motion.manualVel * dt)
+        }
+    }
+
     private fun applyDeadZone(v: Float, zone: Float): Float = when {
         abs(v) <= zone -> 0f
         v > 0f -> v - zone
@@ -134,8 +195,10 @@ class SceneController(
         rightMotion.frameAge = 0f
         leftMotion.worldPos = leftMotion.base
         rightMotion.worldPos = rightMotion.base
-        leftMotion.detected = leftMotion.latest?.detected == true
-        rightMotion.detected = rightMotion.latest?.detected == true
+        leftMotion.manualVel = V3.ZERO
+        rightMotion.manualVel = V3.ZERO
+        leftMotion.detected = !leftMotion.manualMode && leftMotion.latest?.detected == true
+        rightMotion.detected = !rightMotion.manualMode && rightMotion.latest?.detected == true
         leftWorldPos = leftMotion.base
         rightWorldPos = rightMotion.base
         leftHand.basePos = leftMotion.base
@@ -176,6 +239,8 @@ class SceneController(
                 b.angVel = V3.ZERO
                 hold.body = null
                 hold.contactOffsetLocal = V3.ZERO
+                hold.followVel = V3.ZERO
+                hold.lastCursor = V3.ZERO
             }
         }
         var cube = physics.bodies.firstOrNull { it.shape is Shape.Box }
@@ -202,16 +267,18 @@ class SceneController(
         val safeDt = dt.coerceIn(0.001f, 0.05f)
         sceneTime += safeDt
 
-        // 1. Позиция рук из камеры: экстраполяция по скорости маркера + One-Euro.
+        // 1. Позиция рук: камера (если Joy-Con не активен) либо стик Joy-Con.
         updateHandFromCamera(-1, leftMotion, safeDt)
         updateHandFromCamera(1, rightMotion, safeDt)
+        applyStickMove(-1, leftMotion, input, safeDt)
+        applyStickMove(1, rightMotion, input, safeDt)
 
         prevLeftPos = leftWorldPos
         prevRightPos = rightWorldPos
         leftWorldPos = leftMotion.worldPos
         rightWorldPos = rightMotion.worldPos
-        leftDetected = leftMotion.detected
-        rightDetected = rightMotion.detected
+        leftDetected = leftMotion.detected || leftMotion.manualMode
+        rightDetected = rightMotion.detected || rightMotion.manualMode
         leftHand.basePos = leftWorldPos
         rightHand.basePos = rightWorldPos
         leftHand.offset = V3.ZERO
@@ -221,9 +288,9 @@ class SceneController(
         leftVel = ((leftWorldPos - prevLeftPos) * invDt).clampLen(6f)
         rightVel = ((rightWorldPos - prevRightPos) * invDt).clampLen(6f)
 
-        // 2. Ручная докрутка в фолбэке (стик/крестовина соответствующей Joy-Con).
-        leftChain.updateManual(safeDt, input.stickX(-1), input.stickY(-1), input.hatX(-1), input.hatY(-1))
-        rightChain.updateManual(safeDt, input.stickX(1), input.stickY(1), input.hatX(1), input.hatY(1))
+        // 2. Ручная докрутка в фолбэке (крестовина/hat Joy-Con), стик двигает руку.
+        leftChain.updateManual(safeDt, 0f, 0f, input.hatX(-1), input.hatY(-1))
+        rightChain.updateManual(safeDt, 0f, 0f, input.hatX(1), input.hatY(1))
 
         // 3. Сброс центрального угла по L3/R3 (по фронту нажатия).
         val resetL = input.resetHeld(-1)
@@ -255,7 +322,7 @@ class SceneController(
 
     private fun updateHandFromCamera(side: Int, motion: HandMotion, dt: Float) {
         val pose = motion.latest
-        val detected = pose?.detected == true
+        val detected = pose?.detected == true && !motion.manualMode
         if (detected && pose != null) {
             if (!motion.wasDetected) {
                 motion.fx.reset()
@@ -346,12 +413,18 @@ class SceneController(
         if (!trigger) {
             hold.body?.let { body ->
                 if (body.heldBy == side) body.heldBy = 0
-                body.vel = V3.ZERO
+                body.vel = if (hold.followVel.len() > 0.35f) {
+                    (hold.followVel * 0.85f).clampLen(5f)
+                } else {
+                    V3.ZERO
+                }
                 body.angVel = V3.ZERO
                 body.resting = false
             }
             hold.body = null
             hold.contactOffsetLocal = V3.ZERO
+            hold.followVel = V3.ZERO
+            hold.lastCursor = V3.ZERO
             return
         }
 
@@ -360,8 +433,15 @@ class SceneController(
         }
         val body = hold.body ?: return
 
-        // Позиция следует за рукой с камеры; точка контакта фиксирована на грани тела.
-        val kPos = (1f - exp(-14f * dt)).coerceIn(0f, 1f)
+        if (dt > 1e-4f) {
+            val cursorVel = ((cursor - hold.lastCursor) * (1f / dt)).clampLen(6f)
+            val kVel = (1f - exp(-18f * dt)).coerceIn(0f, 1f)
+            hold.followVel = V3.lerp(hold.followVel, cursorVel, kVel)
+        }
+        hold.lastCursor = cursor
+
+        // Позиция следует за рукой; точка контакта фиксирована на грани тела.
+        val kPos = (1f - exp(-22f * dt)).coerceIn(0f, 1f)
         val contactWorld = body.quat.rotate(hold.contactOffsetLocal)
         val desiredBodyPos = cursor - contactWorld
         val target = clampBodyTarget(desiredBodyPos, body)
@@ -405,6 +485,8 @@ class SceneController(
         hold.lastSource = chain.activeSource()
         hold.refDelta = chain.currentDelta()
         hold.contactOffsetLocal = computeContactOffset(body, cursor, 0.16f * gloveScale)
+        hold.followVel = V3.ZERO
+        hold.lastCursor = cursor
     }
 
     /**
@@ -475,6 +557,9 @@ class SceneController(
     companion object {
         const val EXTRAPOLATION_LEAD_SEC = 0.045f
         const val MAX_EXTRAPOLATION_AGE = 0.180f
+        const val MANUAL_STICK_DEADZONE = 0.12f
+        const val MANUAL_MOVE_SPEED = 2.8f
+        const val MANUAL_DEPTH_SPEED = 2.0f
 
         fun bodyLabel(body: RigidBody?): String = when (body?.shape) {
             is Shape.Sphere -> "мяч"

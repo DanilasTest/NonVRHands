@@ -189,13 +189,17 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
             scene.onCameraFrame(snapshot.frame)
         }
 
-        // Сгибы 4 пальцев из кнопок/крестовины/стика соответствующей Joy-Con.
-        inputState.computeTargets(-1, useAxes = true, out = leftTargets)
+        // Сгибы 4 пальцев: только кнопки/крестовина, стик двигает руку.
+        inputState.computeTargets(-1, useAxes = false, out = leftTargets)
         inputState.computeTargets(1, useAxes = false, out = rightTargets)
         scene.leftHand.setTargets(leftTargets)
         scene.rightHand.setTargets(rightTargets)
 
-        // Руки — из камеры; захват/вращение/физика — в SceneController.
+        // Joy-Con в руках: стик двигает руку, камера её не перезаписывает.
+        scene.setControllerConnected(-1, joyCon.isConnected(-1))
+        scene.setControllerConnected(1, joyCon.isConnected(1))
+
+        // Движение рук, захват/бросок, вращение и физика — в SceneController.
         scene.update(dt, inputState)
 
         // Камера плавно следует за центром рук (стабильный yaw = 0).
@@ -262,13 +266,17 @@ class HandView(context: Context, lifecycleOwner: LifecycleOwner) : View(context)
                 "Z=${if (scene.invertZ) "вкл" else "выкл"} · " +
                 "? — справка" to false
         )
+        lines.add("Стик — рука X/Y · L1/R1 + стик ↑↓ — глубина" to true)
+        lines.add("ZL/ZR — взять/бросить · гироскоп — вращение предмета" to false)
         lines.add("USB: ${joyCon.usbStatusLine()}" to false)
         for (d in joyCon.debugDeviceLines.take(1)) lines.add(d to false)
         if (helpVisible) {
             lines.add("— Управление —" to true)
-            lines.add("ZL/ZR — захват/отпустить · L3/R3 — сброс угла" to false)
-            lines.add("L: крест/стик — 4 пальца · R: Y/X/B/A — 4 пальца" to false)
-            lines.add("R или Recenter — нейтраль камеры (x0, y0, area0)" to false)
+            lines.add("ZL/ZR — взять/бросить (скорость руки задаёт бросок)" to false)
+            lines.add("Стик L/R — рука по X/Y · L1/R1 + стик ↑↓ — глубина" to false)
+            lines.add("L3/R3 — сброс центра поворота; гироскоп — вращение" to false)
+            lines.add("L: крест — пальцы · R: Y/X/B/A — пальцы" to false)
+            lines.add("R или Recenter — сброс рук/нейтраль камеры" to false)
             lines.add("Сброс куба — вернуть куб на место; InvX/Y/Z — инверсия осей" to false)
             lines.add("Камера: L=cyan/blue, R=red; Z=sqrt(area/area0)" to false)
             lines.add(

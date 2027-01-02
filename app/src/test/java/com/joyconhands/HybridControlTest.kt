@@ -565,6 +565,100 @@ class HybridControlTest {
     }
 
     @Test
+    fun joyConStickMovesHandAndIgnoresCamera() {
+        val scene = SceneController()
+        val input = HandInputState()
+        val dt = 1f / 60f
+        val neutralLeft = pose(0.5f, 0.5f, 0.01f)
+        val neutralRight = pose(0.8f, 0.5f, 0.01f)
+        scene.onCameraFrame(HandTrackFrame(neutralLeft, neutralRight))
+        repeat(20) { scene.update(dt, input) }
+
+        scene.setControllerConnected(-1, true)
+        // Камера больше не двигает левую руку.
+        scene.onCameraFrame(HandTrackFrame(pose(0.75f, 0.2f, 0.02f), neutralRight))
+        repeat(30) { scene.update(dt, input) }
+        assertEquals(-0.95f, scene.leftWorldPos.x, 0.02f)
+        assertEquals(0.75f, scene.leftWorldPos.y, 0.02f)
+        assertTrue(scene.leftDetected)
+
+        // Стик вправо/вверх двигает руку по X/Y, Z не меняется.
+        input.updateAxes(-1, 0f, 0f, 0.8f, -0.8f)
+        repeat(30) { scene.update(dt, input) }
+        assertTrue("x should move right: ${scene.leftWorldPos.x}", scene.leftWorldPos.x > -0.3f)
+        assertTrue("y should move up: ${scene.leftWorldPos.y}", scene.leftWorldPos.y > 1.0f)
+        assertEquals(0f, scene.leftWorldPos.z, 0.02f)
+
+        // L1 + стик вверх/вниз двигает руку по глубине, а не по Y.
+        val yBefore = scene.leftWorldPos.y
+        input.press(-1, InputButton.L1, true)
+        input.updateAxes(-1, 0f, 0f, 0f, -0.9f)
+        repeat(30) { scene.update(dt, input) }
+        assertTrue("z should move into scene: ${scene.leftWorldPos.z}", scene.leftWorldPos.z < -0.35f)
+        assertEquals(yBefore, scene.leftWorldPos.y, 0.02f)
+    }
+
+    @Test
+    fun joyConGrabAndThrowFollowsStickVelocity() {
+        val scene = SceneController()
+        scene.physics.resetDemo()
+        val ball = scene.physics.bodies[0]
+        val input = HandInputState()
+        val dt = 1f / 60f
+        scene.setControllerConnected(-1, true)
+        repeat(5) { scene.update(dt, input) }
+
+        input.press(-1, InputButton.ZL, true)
+        scene.update(dt, input)
+        assertEquals(-1, ball.heldBy)
+
+        // Ведём руку стиком вверх-вправо с зажатым ZL.
+        input.updateAxes(-1, 0f, 0f, 0.8f, -0.8f)
+        repeat(30) { scene.update(dt, input) }
+        assertTrue("ball follows hand: y=${ball.pos.y} x=${ball.pos.x}", ball.pos.y > 1.1f && ball.pos.x > -0.6f)
+        assertTrue("stick must not rotate held object", ball.quat.conj().mul(Quat.ID).angle() < 0.01f)
+
+        // Отпускаем курок на движении — предмет должен получить скорость руки.
+        input.press(-1, InputButton.ZL, false)
+        scene.update(dt, input)
+        assertEquals(0, ball.heldBy)
+        assertTrue("throw speed=${ball.vel.len()}", ball.vel.len() > 0.8f)
+        assertTrue("throw direction x=${ball.vel.x}", ball.vel.x > 0.2f)
+        assertTrue("throw direction y=${ball.vel.y}", ball.vel.y > 0.2f)
+
+        // Без движения руки отпускание не подбрасывает предмет.
+        val scene2 = SceneController()
+        scene2.physics.resetDemo()
+        val ball2 = scene2.physics.bodies[0]
+        val input2 = HandInputState()
+        scene2.setControllerConnected(-1, true)
+        repeat(5) { scene2.update(dt, input2) }
+        input2.press(-1, InputButton.ZL, true)
+        repeat(20) { scene2.update(dt, input2) }
+        assertEquals(-1, ball2.heldBy)
+        input2.press(-1, InputButton.ZL, false)
+        scene2.update(dt, input2)
+        assertTrue("no stick motion => no throw: vel=${ball2.vel}", ball2.vel.len() < 0.5f)
+    }
+
+    @Test
+    fun rightJoyConUsesR1ForDepthAndZRForGrab() {
+        val scene = SceneController()
+        val input = HandInputState()
+        val dt = 1f / 60f
+        repeat(5) { scene.update(dt, input) }
+        scene.setControllerConnected(1, true)
+        input.press(1, InputButton.R1, true)
+        input.updateAxes(1, 0f, 0f, 0f, -0.9f)
+        repeat(30) { scene.update(dt, input) }
+        assertTrue("right z should move: ${scene.rightWorldPos.z}", scene.rightWorldPos.z < -0.35f)
+
+        input.press(1, InputButton.ZR, true)
+        scene.update(dt, input)
+        assertNotNull(scene.heldBody(1))
+    }
+
+    @Test
     fun gluedBodyIgnoresGravityWhileHeldByScene() {
         val physics = PhysicsWorld()
         val body = RigidBody(Shape.Box(0.18f, 0.18f, 0.18f), V3(0f, 1.5f, 0f), mass = 1.2f)

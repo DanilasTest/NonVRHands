@@ -119,6 +119,8 @@ class UsbJoyConManager(
 
     fun statusLine(): String = "L=${status[0]} R=${status[1]}"
 
+    fun isConnected(idx: Int): Boolean = connections[idx]?.active == true
+
     private fun extractDevice(intent: Intent): UsbDevice? {
         return try {
             if (Build.VERSION.SDK_INT >= 33) {
@@ -322,7 +324,8 @@ class UsbJoyConManager(
         val rawX = if (idx == 0) parsed.leftStickX else parsed.rightStickX
         val rawY = if (idx == 0) parsed.leftStickY else parsed.rightStickY
         val sx = if (abs(rawX) < 0.18f) 0f else rawX
-        val sy = if (abs(rawY) < 0.18f) 0f else rawY
+        // В протоколе Joy-Con вверх — положительный Y; в HandInputState вверх отрицательный.
+        val sy = if (abs(rawY) < 0.18f) 0f else -rawY
         input.updateAxes(side, 0f, 0f, sx, sy)
         onChanged()
     }

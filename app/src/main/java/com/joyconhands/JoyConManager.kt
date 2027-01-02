@@ -412,6 +412,10 @@ class JoyConManager(
 
     fun usbStatusLine(): String = usb.statusLine()
 
+    fun isConnected(side: Int): Boolean =
+        if (side < 0) leftName != null || usb.isConnected(0)
+        else rightName != null || usb.isConnected(1)
+
     companion object {
         private const val TAG = "JoyConManager"
         private const val NINTENDO_VID = 0x057E
